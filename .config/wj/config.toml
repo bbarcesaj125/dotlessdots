@@ -1,6 +1,6 @@
 # wj TUI appearance. Built-in themes: run `wj --list-themes`.
 # Precedence: --theme=<name> > WJ_THEME > this file > "terminal".
-theme = "terminal"
+theme = "opencode"
 
 # Optional per-role overrides on top of the chosen theme.
 # Values: #rrggbb (or "default" for the terminal's own fg/bg).
