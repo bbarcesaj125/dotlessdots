@@ -10,6 +10,7 @@
 --     short debounce instead of reading the old position immediately.
 --   * end-file fires for every transition (including quit), which makes it
 --     the single place that flushes the final position of a file.
+--   * shutdown writes a consistent snapshot of the journal for Drive sync.
 
 local mp = require 'mp'
 local utils = require 'mp.utils'
@@ -177,16 +178,18 @@ mp.register_event('end-file', function(event)
 end)
 
 mp.register_event('shutdown', function()
-    if not cur.path then
-        return
+    if cur.path then
+        if cur.completed then
+            -- mpv saves watch_later during quit before this handler runs; make
+            -- sure a completed file does not keep a resume point at the credits.
+            send_done_again()
+        else
+            send_pos()
+        end
     end
-    if cur.completed then
-        -- mpv saves watch_later during quit before this handler runs; make
-        -- sure a completed file does not keep a resume point at the credits.
-        send_done_again()
-    else
-        send_pos()
-    end
+    -- Snapshot to ~/Drive after the final position is in the live journal.
+    -- wj exits non-zero if it cannot, which only logs a warning in mpv.
+    call_wj({'backup'})
 end)
 
 mp.add_periodic_timer(tonumber(opts.tick) or 10, function()

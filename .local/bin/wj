@@ -5,9 +5,12 @@ Every file or URL played with mpv is recorded by the watch-journal Lua
 script. wj reads that journal, shows series folders as episode checklists,
 and hands the chosen item to mpv (which still owns per-file resume).
 
-The journal database lives in the private repository because watch history
-is private: ~/Projects/machine-priv/watch-journal/journal.db
-Set WJ_DB to override it (used by the test suite).
+The live journal database lives in the private repository because watch
+history is private: ~/Projects/machine-priv/watch-journal/journal.db
+A consistent snapshot is copied to ~/Drive/Backups/watch-journal/journal.db
+so Google Drive keeps an off-machine backup; the live file is never in
+~/Drive, because rclone bisync cannot safely mirror an open SQLite file.
+Set WJ_DB / WJ_BACKUP to override either path (used by the test suite).
 """
 
 from __future__ import annotations
@@ -15,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -27,6 +31,7 @@ from urllib.parse import urlparse
 # =============================================================================
 
 DEFAULT_DB = Path.home() / "Projects" / "machine-priv" / "watch-journal" / "journal.db"
+DEFAULT_BACKUP = Path.home() / "Drive" / "Backups" / "watch-journal" / "journal.db"
 DEFAULT_WATCH_LATER = Path.home() / ".config" / "mpv" / "watch_later"
 
 VIDEO_EXTS = {
@@ -75,11 +80,16 @@ usage:
   wj done <path|url>      mark as finished
   wj undo <path|url>      mark as not finished
   wj rm <path|url>        remove an entry
+  wj backup [dest]        write a consistent snapshot (default:
+                          ~/Drive/Backups/watch-journal/journal.db)
+  wj restore [src]        replace the live journal with a snapshot
+                          (close mpv first; default source is the backup)
   wj -h, --help           this help
 
 mpv records automatically through ~/.config/mpv/scripts/watch-journal.lua.
-The database lives in ~/Projects/machine-priv/watch-journal/journal.db;
-set WJ_DB to point at a different file.
+A snapshot is also written when an mpv session ends and after done/undo/rm.
+The live database lives in ~/Projects/machine-priv/watch-journal/journal.db;
+set WJ_DB / WJ_BACKUP to override the live or backup path.
 """
 
 # =============================================================================
@@ -90,6 +100,11 @@ set WJ_DB to point at a different file.
 def db_file() -> Path:
     override = os.environ.get("WJ_DB")
     return Path(override).expanduser() if override else DEFAULT_DB
+
+
+def backup_file() -> Path:
+    override = os.environ.get("WJ_BACKUP")
+    return Path(override).expanduser() if override else DEFAULT_BACKUP
 
 
 def connect() -> sqlite3.Connection:
@@ -132,6 +147,80 @@ def folder_hint(entry: dict) -> str:
 # =============================================================================
 # Recorder backend (called by the mpv Lua script)
 # =============================================================================
+
+
+def backup_to(dest: Path) -> Path:
+    """Write a transaction-consistent copy of the live journal to dest."""
+    source_path = db_file()
+    dest = Path(dest).expanduser()
+    if dest.resolve() == source_path.resolve():
+        raise ValueError("backup destination is the live journal")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(f".{dest.name}.tmp.{os.getpid()}")
+    try:
+        src = connect()
+        dst = sqlite3.connect(tmp)
+        try:
+            # SQLite's online backup API reads a consistent snapshot even if
+            # another process is writing to the live journal right now.
+            src.backup(dst)
+        finally:
+            dst.close()
+            src.close()
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, dest)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+    return dest
+
+
+def auto_backup() -> None:
+    """Best-effort snapshot after journal changes; never break recording."""
+    try:
+        backup_to(backup_file())
+    except Exception:
+        pass
+
+
+def restore_from(src: Path) -> None:
+    """Replace the live journal with a validated snapshot."""
+    src = Path(src).expanduser()
+    if not src.is_file():
+        raise FileNotFoundError(src)
+    # Validate the snapshot before touching the live journal.
+    probe = sqlite3.connect(src)
+    try:
+        tables = {
+            row[0]
+            for row in probe.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+    finally:
+        probe.close()
+    if "entries" not in tables:
+        raise ValueError("not a watch journal snapshot")
+    dest = db_file()
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(f".{dest.name}.restore.{os.getpid()}")
+    try:
+        shutil.copyfile(src, tmp)
+        os.replace(tmp, dest)
+        # A leftover rollback/WAL file from the old database must not be
+        # replayed against the restored one.
+        for suffix in ("-journal", "-wal", "-shm"):
+            try:
+                Path(str(dest) + suffix).unlink()
+            except OSError:
+                pass
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def record_open(raw: str, duration: float, title: str) -> None:
@@ -234,6 +323,7 @@ def record_done(raw: str, duration: float) -> None:
             watch_later_file(key).unlink()
         except OSError:
             pass
+    auto_backup()
 
 
 # =============================================================================
@@ -622,6 +712,7 @@ def cmd_mark(args: list[str], action: str) -> int:
             return 1
         with con:
             con.execute("DELETE FROM entries WHERE key=?", (key,))
+        auto_backup()
         print(f"removed: {key}")
         return 0
     if row is None:
@@ -632,7 +723,36 @@ def cmd_mark(args: list[str], action: str) -> int:
             "UPDATE entries SET completed=0, position=0, last_played=? WHERE key=?",
             (now, key),
         )
+    auto_backup()
     print(f"marked {action}: {key}")
+    return 0
+
+
+def cmd_backup(args: list[str]) -> int:
+    if len(args) > 1:
+        print("usage: wj backup [dest]", file=sys.stderr)
+        return 2
+    dest = Path(args[0]) if args else backup_file()
+    try:
+        written = backup_to(dest)
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        print(f"wj: backup failed: {exc}", file=sys.stderr)
+        return 1
+    print(f"backed up: {written}")
+    return 0
+
+
+def cmd_restore(args: list[str]) -> int:
+    if len(args) > 1:
+        print("usage: wj restore [src]", file=sys.stderr)
+        return 2
+    src = Path(args[0]) if args else backup_file()
+    try:
+        restore_from(src)
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        print(f"wj: restore failed: {exc}", file=sys.stderr)
+        return 1
+    print(f"restored from: {src.expanduser()}")
     return 0
 
 
@@ -679,6 +799,10 @@ def main(argv: list[str]) -> int:
         return cmd_last(argv[1:])
     if cmd in ("done", "undo", "rm"):
         return cmd_mark(argv[1:], cmd)
+    if cmd == "backup":
+        return cmd_backup(argv[1:])
+    if cmd == "restore":
+        return cmd_restore(argv[1:])
     if cmd == "_record":
         return cmd_record(argv[1:])
     if cmd.startswith("-"):
