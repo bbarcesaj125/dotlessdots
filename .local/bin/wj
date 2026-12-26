@@ -30,6 +30,7 @@ import sys
 import tempfile
 import threading
 import time
+import tomllib
 import unicodedata
 from pathlib import Path
 from urllib.parse import urlparse
@@ -43,6 +44,7 @@ DEFAULT_BACKUP = Path.home() / "Drive" / "Backups" / "watch-journal" / "journal.
 DEFAULT_WATCH_LATER = Path.home() / ".config" / "mpv" / "watch_later"
 RECENT_DIR_LIMIT = 20
 PICKER_MODE = "tui"
+THEME_OVERRIDE: str | None = None
 
 VIDEO_EXTS = {
     ".3gp", ".asf", ".avi", ".divx", ".flv", ".m2ts", ".m4v", ".mkv", ".mov",
@@ -109,6 +111,7 @@ usage:
                           ~/Drive/Backups/watch-journal/journal.db)
   wj restore [src]        replace the live journal with a snapshot
                           (close mpv first; default source is the backup)
+  wj --list-themes        list built-in TUI themes
   wj -h, --help           this help
 
 picker modes (wj, wj files, wj <dir>):
@@ -122,6 +125,11 @@ TUI keys: up/down move, enter plays, left arrow/esc goes back (or quits on
 the first screen), type to filter, backspace edits the filter, alt-p pin,
 alt-f favorite, alt-t preview toggle, ctrl-l redraw, ctrl-c quit. A click on
 [← Back] goes back; clicking a row selects it, double-click plays.
+
+TUI theme: --theme=<name> (also WJ_THEME=<name>), or `theme = "..."` in
+~/.config/wj/config.toml; default is "terminal" (follows terminal colors).
+Run `wj --list-themes` for built-ins; [colors] in config.toml overrides any
+role with #rrggbb or "default".
 
 mpv records automatically through ~/.config/mpv/scripts/watch-journal.lua.
 A snapshot is also written when an mpv session ends and after changes made
@@ -925,6 +933,30 @@ def fuzzy_match(query: str, text: str) -> set[int] | None:
     return hits
 
 
+def status_role(entry: dict) -> str:
+    if entry.get("missing"):
+        return "error"
+    if entry.get("completed"):
+        return "finished"
+    if float(entry.get("position") or 0) > 0:
+        return "progress"
+    return "muted"
+
+
+def styled_row(key: str, parts: list[tuple[str, str]], entry: dict) -> dict:
+    """Build a row from (text, role) parts; text and per-char roles stay aligned."""
+    chunks = []
+    roles: list[str] = []
+    for chunk, role in parts:
+        if not chunk:
+            continue
+        chunks.append(chunk)
+        roles.extend([role] * len(chunk))
+    return {
+        "key": key, "text": "".join(chunks), "roles": roles, "entry": entry,
+    }
+
+
 def tui_dirs_rows(entries: list[dict]) -> list[dict]:
     statuses = []
     for item in entries:
@@ -937,12 +969,33 @@ def tui_dirs_rows(entries: list[dict]) -> list[dict]:
     width = max((text_cells(st) for st in statuses), default=0)
     rows = []
     for item, st in zip(entries, statuses):
+        if item["missing"]:
+            st_role = "error"
+        elif item.get("latest"):
+            st_role = status_role(item["latest"])
+        else:
+            st_role = "muted"
         pin = "📌" if item["pinned"] else "  "
         star = "★" if item["favorite"] else " "
         when = rel_time(item["last_opened"]) if item["last_opened"] else "never"
         gap = " " * max(0, width - text_cells(st))
-        text = f"{pin}{star}  {compact_dir(item['path'])}  {st}{gap}  {when}"
-        rows.append({"key": item["path"], "text": text, "entry": item})
+        rows.append(
+            styled_row(
+                item["path"],
+                [
+                    (pin, "accent" if item["pinned"] else "fg"),
+                    (star, "favorite" if item["favorite"] else "fg"),
+                    ("  ", "fg"),
+                    (compact_dir(item["path"]), "fg"),
+                    ("  ", "fg"),
+                    (st, st_role),
+                    (gap, "fg"),
+                    ("  ", "fg"),
+                    (when, "muted"),
+                ],
+                item,
+            )
+        )
     return rows
 
 
@@ -953,8 +1006,20 @@ def tui_dir_rows(entries: list[dict]) -> list[dict]:
     for entry, st in zip(entries, statuses):
         when = rel_time(entry["last_played"]) if entry.get("last_played") else "never"
         gap = " " * max(0, width - text_cells(st))
-        text = f"{st}{gap}  {sanitize(entry['name'])}  {when}"
-        rows.append({"key": entry["key"], "text": text, "entry": entry})
+        rows.append(
+            styled_row(
+                entry["key"],
+                [
+                    (st, status_role(entry)),
+                    (gap, "fg"),
+                    ("  ", "fg"),
+                    (sanitize(entry["name"]), "fg"),
+                    ("  ", "fg"),
+                    (when, "muted"),
+                ],
+                entry,
+            )
+        )
     return rows
 
 
@@ -969,8 +1034,22 @@ def tui_file_rows(entries: list[dict]) -> list[dict]:
         else:
             where = compact_dir(entry["dir"] or "")
         gap = " " * max(0, width - text_cells(st))
-        text = f"{st}{gap}  {name}  {where}  {rel_time(entry['last_played'])}"
-        rows.append({"key": entry["key"], "text": text, "entry": entry})
+        rows.append(
+            styled_row(
+                entry["key"],
+                [
+                    (st, status_role(entry)),
+                    (gap, "fg"),
+                    ("  ", "fg"),
+                    (name, "fg"),
+                    ("  ", "fg"),
+                    (where, "muted"),
+                    ("  ", "fg"),
+                    (rel_time(entry["last_played"]), "muted"),
+                ],
+                entry,
+            )
+        )
     return rows
 
 
@@ -1141,6 +1220,191 @@ def _build_xterm_palette() -> list[tuple[int, int, int]]:
 
 
 XTERM_PALETTE = _build_xterm_palette()
+
+# --- Themes ----------------------------------------------------------------
+
+THEME_ROLES = (
+    "bg", "fg", "muted", "accent", "border", "selected_bg", "selected_fg",
+    "match", "finished", "progress", "error", "favorite",
+)
+DEFAULT_THEME = "terminal"
+
+# terminal uses the terminal's own default fg/bg (-1) and ANSI colors 0..15;
+# all other themes use hex colors mapped to fixed xterm-256 slots 16..255.
+THEMES: dict[str, dict[str, object]] = {
+    "terminal": {
+        "bg": -1, "fg": -1, "muted": 8, "accent": 6, "border": 8,
+        "selected_bg": 4, "selected_fg": 7, "match": 6, "finished": 2,
+        "progress": 3, "error": 1, "favorite": 3,
+    },
+    "opencode": {
+        "bg": "#0f0f0f", "fg": "#eeeeee", "muted": "#7a7a7a",
+        "accent": "#fab283", "border": "#3a3a3a", "selected_bg": "#242424",
+        "selected_fg": "#ffffff", "match": "#fab283", "finished": "#7fd88f",
+        "progress": "#f5a742", "error": "#e06c75", "favorite": "#f5c542",
+    },
+    "tokyo-night": {
+        "bg": "#1a1b26", "fg": "#c0caf5", "muted": "#565f89",
+        "accent": "#7aa2f7", "border": "#3b4261", "selected_bg": "#283457",
+        "selected_fg": "#c0caf5", "match": "#7dcfff", "finished": "#9ece6a",
+        "progress": "#e0af68", "error": "#f7768e", "favorite": "#e0af68",
+    },
+    "catppuccin-mocha": {
+        "bg": "#1e1e2e", "fg": "#cdd6f4", "muted": "#6c7086",
+        "accent": "#89b4fa", "border": "#45475a", "selected_bg": "#313244",
+        "selected_fg": "#cdd6f4", "match": "#94e2d5", "finished": "#a6e3a1",
+        "progress": "#f9e2af", "error": "#f38ba8", "favorite": "#f9e2af",
+    },
+    "gruvbox-dark": {
+        "bg": "#282828", "fg": "#ebdbb2", "muted": "#928374",
+        "accent": "#fabd2f", "border": "#504945", "selected_bg": "#3c3836",
+        "selected_fg": "#ebdbb2", "match": "#83a598", "finished": "#b8bb26",
+        "progress": "#fabd2f", "error": "#fb4934", "favorite": "#fabd2f",
+    },
+    "monokai": {
+        "bg": "#272822", "fg": "#f8f8f2", "muted": "#75715e",
+        "accent": "#a6e22e", "border": "#3e3d32", "selected_bg": "#3e3d32",
+        "selected_fg": "#f8f8f2", "match": "#66d9ef", "finished": "#a6e22e",
+        "progress": "#e6db74", "error": "#f92672", "favorite": "#e6db74",
+    },
+    "nord": {
+        "bg": "#2e3440", "fg": "#d8dee9", "muted": "#4c566a",
+        "accent": "#88c0d0", "border": "#3b4252", "selected_bg": "#434c5e",
+        "selected_fg": "#eceff4", "match": "#8fbcbb", "finished": "#a3be8c",
+        "progress": "#ebcb8b", "error": "#bf616a", "favorite": "#ebcb8b",
+    },
+    "dracula": {
+        "bg": "#282a36", "fg": "#f8f8f2", "muted": "#6272a4",
+        "accent": "#bd93f9", "border": "#44475a", "selected_bg": "#44475a",
+        "selected_fg": "#f8f8f2", "match": "#50fa7b", "finished": "#50fa7b",
+        "progress": "#f1fa8c", "error": "#ff5555", "favorite": "#ffb86c",
+    },
+    "solarized-dark": {
+        "bg": "#002b36", "fg": "#839496", "muted": "#586e75",
+        "accent": "#268bd2", "border": "#073642", "selected_bg": "#073642",
+        "selected_fg": "#93a1a1", "match": "#2aa198", "finished": "#859900",
+        "progress": "#b58900", "error": "#dc322f", "favorite": "#b58900",
+    },
+    "solarized-light": {
+        "bg": "#fdf6e3", "fg": "#657b83", "muted": "#93a1a1",
+        "accent": "#268bd2", "border": "#eee8d5", "selected_bg": "#eee8d5",
+        "selected_fg": "#586e75", "match": "#2aa198", "finished": "#859900",
+        "progress": "#b58900", "error": "#dc322f", "favorite": "#b58900",
+    },
+}
+
+_hex_color_cache: dict[tuple[int, int, int], int] = {}
+
+
+def parse_hex_color(value: str) -> tuple[int, int, int] | None:
+    """Parse #rrggbb or #rgb; return None when the string is not a color."""
+    if not isinstance(value, str) or not value.startswith("#"):
+        return None
+    digits = value[1:]
+    if len(digits) == 3:
+        digits = "".join(ch * 2 for ch in digits)
+    if len(digits) != 6:
+        return None
+    try:
+        return int(digits[0:2], 16), int(digits[2:4], 16), int(digits[4:6], 16)
+    except ValueError:
+        return None
+
+
+def nearest_xterm_index(rgb: tuple[int, int, int]) -> int:
+    """Nearest fixed xterm-256 color in slots 16..255 (independent of the
+    terminal's configured 16 base colors)."""
+    cached = _hex_color_cache.get(rgb)
+    if cached is not None:
+        return cached
+    best_index = 16
+    best_distance = None
+    for index in range(16, 256):
+        r, g, b = XTERM_PALETTE[index]
+        distance = (r - rgb[0]) ** 2 * 2 + (g - rgb[1]) ** 2 * 4 + (b - rgb[2]) ** 2 * 3
+        if best_distance is None or distance < best_distance:
+            best_distance = distance
+            best_index = index
+    _hex_color_cache[rgb] = best_index
+    return best_index
+
+
+def _resolve_theme_color(spec: object, role: str) -> int:
+    if isinstance(spec, int):
+        if -1 <= spec <= 255:
+            return spec
+        raise ValueError(f"invalid color for {role}")
+    if isinstance(spec, str):
+        if spec.strip().lower() == "default":
+            return -1
+        rgb = parse_hex_color(spec.strip())
+        if rgb is not None:
+            return nearest_xterm_index(rgb)
+    raise ValueError(f"invalid color for {role}: {spec!r} (use #rrggbb or 'default')")
+
+
+def resolve_theme_palette(colors: dict[str, object]) -> dict[str, int]:
+    missing = [role for role in THEME_ROLES if role not in colors]
+    if missing:
+        raise ValueError(f"theme is missing colors: {', '.join(missing)}")
+    return {role: _resolve_theme_color(colors[role], role) for role in THEME_ROLES}
+
+
+def config_path() -> Path:
+    override = os.environ.get("WJ_CONFIG")
+    if override:
+        return Path(override).expanduser()
+    base = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+    return base / "wj" / "config.toml"
+
+
+def read_config() -> dict:
+    path = config_path()
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}
+    except OSError as exc:
+        raise ValueError(f"cannot read {path}: {exc}") from exc
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        raise ValueError(f"{path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"{path}: top level must be a table")
+    return data
+
+
+def load_tui_theme(cli_override: str | None = None) -> dict[str, int]:
+    """Resolve theme: CLI > WJ_THEME > config theme > default, then overrides."""
+    config = read_config()
+    configured = config.get("theme")
+    if configured is not None and not isinstance(configured, str):
+        raise ValueError("config: 'theme' must be a string")
+    name = cli_override or os.environ.get("WJ_THEME") or configured or DEFAULT_THEME
+    name = str(name).strip().lower()
+    if name not in THEMES:
+        raise ValueError(
+            f"unknown theme '{name}' (built-ins: {', '.join(THEMES)})"
+        )
+    palette: dict[str, object] = dict(THEMES[name])
+    overrides = config.get("colors", {})
+    if not isinstance(overrides, dict):
+        raise ValueError("config: [colors] must be a table")
+    for role, value in overrides.items():
+        if role not in THEME_ROLES:
+            raise ValueError(
+                f"config: unknown color role '{role}' "
+                f"(allowed: {', '.join(THEME_ROLES)})"
+            )
+        palette[role] = _resolve_theme_color(value, role)
+    return resolve_theme_palette(palette)
+
+
+def print_themes() -> None:
+    for name in THEMES:
+        suffix = " (default)" if name == DEFAULT_THEME else ""
+        print(f"{name}{suffix}")
 
 
 def quantize_blocks(image) -> list[list[tuple[int, int]]]:
@@ -1476,8 +1740,13 @@ def _tui_pair(fg: int, bg: int) -> int:
 
 
 class TuiRenderer:
-    def __init__(self):
+    def __init__(self, theme: dict[str, int] | None = None):
         self.stdscr = None
+        self.theme = (
+            theme
+            if theme is not None
+            else resolve_theme_palette(THEMES[DEFAULT_THEME])
+        )
         self.graphics = tui_graphics_mode()
         self.layout_info = tui_layout(1, 24, 80, True)
         self.kitty_key = None
@@ -1486,6 +1755,12 @@ class TuiRenderer:
         self.blocks_data = None
         self.last_preview_file = None
         self.last_preview_ready = False
+
+    def _attr(self, fg_role: str = "fg", bg_role: str = "bg", extra: int = 0) -> int:
+        fg = int(self.theme.get(fg_role, self.theme.get("fg", -1)))
+        bg = int(self.theme.get(bg_role, self.theme.get("bg", -1)))
+        pid = _tui_pair(fg, bg)
+        return (curses.color_pair(pid) if pid else 0) | extra
 
     def reset_after_suspend(self) -> None:
         self.kitty_key = None
@@ -1528,8 +1803,10 @@ class TuiRenderer:
             pass
 
     def _draw_row(self, y: int, width: int, row: dict, selected: bool) -> None:
-        base = curses.A_REVERSE if selected else 0
-        hit_attr = base | curses.A_BOLD | curses.A_UNDERLINE
+        bg_role = "selected_bg" if selected else "bg"
+        pad_attr = self._attr("selected_fg" if selected else "fg", bg_role)
+        roles = row.get("roles") or []
+        hits = row.get("hits") or set()
         col = 0
         for index, ch in enumerate(row["text"]):
             cw = char_width(ch)
@@ -1537,7 +1814,14 @@ class TuiRenderer:
                 continue
             if col + cw > width:
                 break
-            attr = hit_attr if index in row["hits"] else base
+            role = roles[index] if index < len(roles) else "fg"
+            if index in hits:
+                fg_role = "selected_fg" if selected else "match"
+                attr = self._attr(fg_role, bg_role, curses.A_BOLD | curses.A_UNDERLINE)
+            else:
+                if selected and role in ("fg", "muted"):
+                    role = "selected_fg"
+                attr = self._attr(role, bg_role)
             try:
                 self.stdscr.addstr(y, col, ch, attr)
             except curses.error:
@@ -1545,7 +1829,7 @@ class TuiRenderer:
             col += cw
         if col < width:
             try:
-                self.stdscr.addstr(y, col, " " * (width - col), base)
+                self.stdscr.addstr(y, col, " " * (width - col), pad_attr)
             except curses.error:
                 pass
 
@@ -1612,10 +1896,14 @@ class TuiRenderer:
         height, width = win.getmaxyx()
         layout = tui_layout(len(app.stack), height, width, app.preview_on)
         self.layout_info = layout
+        try:
+            win.bkgd(" ", self._attr("fg", "bg"))
+        except curses.error:
+            pass
         if height < 8 or width < 34:
             try:
                 win.erase()
-                win.addstr(0, 0, "wj: terminal too small")
+                win.addstr(0, 0, "wj: terminal too small", self._attr("error", "bg", curses.A_BOLD))
                 win.refresh()
             except curses.error:
                 pass
@@ -1633,22 +1921,31 @@ class TuiRenderer:
         }
         title = "wj · " + titles.get(screen.kind, "")
         label = "[← Back]" if len(app.stack) > 1 else "[← Quit]"
-        self._draw_clipped(0, 0, title, max(0, layout["back_x0"] - 2), curses.A_BOLD)
+        self._draw_clipped(
+            0, 0, title, max(0, layout["back_x0"] - 2),
+            self._attr("accent", "bg", curses.A_BOLD),
+        )
         try:
-            win.addstr(0, layout["back_x0"], label, curses.A_REVERSE | curses.A_BOLD)
+            win.addstr(
+                0, layout["back_x0"], label,
+                self._attr("accent", "selected_bg", curses.A_BOLD),
+            )
         except curses.error:
             pass
         # Filter line
         count_text = f"{screen.cursor + 1}/{len(screen.rows)}" if screen.rows else ""
         count_width = len(count_text) + 1 if count_text else 0
         filter_width = max(1, width - 2 - count_width)
-        self._draw_clipped(1, 0, "> ", 2, curses.A_BOLD)
+        self._draw_clipped(1, 0, "> ", 2, self._attr("accent", "bg", curses.A_BOLD))
         if screen.query:
-            self._draw_clipped(1, 2, screen.query + "▏", filter_width, 0)
+            self._draw_clipped(1, 2, screen.query + "▏", filter_width, self._attr("fg", "bg"))
         else:
-            self._draw_clipped(1, 2, "type to filter…", filter_width, curses.A_DIM)
+            self._draw_clipped(1, 2, "type to filter…", filter_width, self._attr("muted", "bg"))
         if count_text:
-            self._draw_clipped(1, max(2, width - len(count_text) - 1), count_text, len(count_text), curses.A_DIM)
+            self._draw_clipped(
+                1, max(2, width - len(count_text) - 1), count_text, len(count_text),
+                self._attr("muted", "bg"),
+            )
         # List
         top = layout["list_top"]
         list_height = layout["list_height"]
@@ -1662,7 +1959,7 @@ class TuiRenderer:
                 empty = "nothing recorded yet — play something in mpv first"
             else:
                 empty = f"no videos or history in {shorten(screen.root or '')}"
-            self._draw_clipped(top, 0, empty, list_width, curses.A_DIM)
+            self._draw_clipped(top, 0, empty, list_width, self._attr("muted", "bg"))
         else:
             if screen.cursor < screen.offset:
                 screen.offset = screen.cursor
@@ -1687,29 +1984,35 @@ class TuiRenderer:
             pw = layout["preview_width"]
             for y in range(1, height - 1):
                 try:
-                    win.addstr(y, sep_x, "│", curses.A_DIM)
+                    win.addstr(y, sep_x, "│", self._attr("border", "bg"))
                 except curses.error:
                     pass
             if thumb_path is not None and self.graphics == "blocks":
                 self._draw_blocks(win, thumb_path, layout)
             elif file_path and thumb_path is None:
-                self._draw_clipped(top + 1, px, "generating preview…", pw, curses.A_DIM)
+                self._draw_clipped(top + 1, px, "generating preview…", pw, self._attr("muted", "bg"))
             elif not file_path:
-                self._draw_clipped(top + 1, px, "no thumbnail", pw, curses.A_DIM)
+                self._draw_clipped(top + 1, px, "no thumbnail", pw, self._attr("muted", "bg"))
             info = target["info"] if target else ["no selection"]
             info_y = top + layout["image_rows"] + 1
             for j, line in enumerate(info):
                 if info_y + j >= height - 1:
                     break
-                self._draw_clipped(info_y + j, px, line, pw, curses.A_BOLD if j == 0 else 0)
+                attr = self._attr("fg", "bg", curses.A_BOLD) if j == 0 else self._attr("muted", "bg")
+                self._draw_clipped(info_y + j, px, line, pw, attr)
             if thumb_path is not None and self.graphics == "none":
-                self._draw_clipped(top + 1, px, "preview image off", pw, curses.A_DIM)
+                self._draw_clipped(top + 1, px, "preview image off", pw, self._attr("muted", "bg"))
         # Footer
         footer = app.message or (
             "↑↓ move · enter play · ←/esc back · alt-p pin · alt-f fav "
             "· alt-t preview · ctrl-c quit"
         )
-        self._draw_clipped(height - 1, 0, footer, width, curses.A_DIM | curses.A_BOLD)
+        footer_attr = (
+            self._attr("accent", "bg", curses.A_BOLD)
+            if app.message
+            else self._attr("muted", "bg")
+        )
+        self._draw_clipped(height - 1, 0, footer, width, footer_attr)
         try:
             win.refresh()
         except curses.error:
@@ -1851,6 +2154,11 @@ def tui_handle_key(app: TuiApp, renderer: TuiRenderer, key, win) -> tuple[str, d
 
 
 def tui_run(start_dir: str | None = None, files_only: bool = False) -> int:
+    try:
+        theme = load_tui_theme(THEME_OVERRIDE)
+    except ValueError as exc:
+        print(f"wj: theme: {exc}", file=sys.stderr)
+        return 2
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         print(
             "wj: the TUI picker needs a terminal; use --picker=fzf (or WJ_PICKER=fzf) instead.",
@@ -1858,7 +2166,7 @@ def tui_run(start_dir: str | None = None, files_only: bool = False) -> int:
         )
         return 1
     app = TuiApp(start_dir=start_dir, files_only=files_only)
-    renderer = TuiRenderer()
+    renderer = TuiRenderer(theme)
     stdscr = None
     os.environ.setdefault("ESCDELAY", "25")
     try:
@@ -2250,12 +2558,45 @@ def extract_picker_mode(argv: list[str]) -> tuple[str | None, list[str], str | N
     return mode, rest, None
 
 
+def extract_theme_options(argv: list[str]) -> tuple[str | None, bool, list[str], str | None]:
+    """Pull --theme/--list-themes out of argv so they work anywhere."""
+    theme = None
+    list_themes = False
+    rest: list[str] = []
+    index = 0
+    while index < len(argv):
+        arg = argv[index]
+        if arg == "--list-themes":
+            list_themes = True
+            index += 1
+        elif arg.startswith("--theme="):
+            theme = arg.split("=", 1)[1]
+            index += 1
+        elif arg == "--theme":
+            if index + 1 >= len(argv):
+                return theme, list_themes, rest, "missing value for --theme"
+            theme = argv[index + 1]
+            index += 2
+        else:
+            rest.append(arg)
+            index += 1
+    return theme, list_themes, rest, None
+
+
 def main(argv: list[str]) -> int:
-    global PICKER_MODE
+    global PICKER_MODE, THEME_OVERRIDE
     mode, argv, error = extract_picker_mode(argv)
     if error:
         print(f"wj: {error}", file=sys.stderr)
         return 2
+    theme, list_themes, argv, theme_error = extract_theme_options(argv)
+    if theme_error:
+        print(f"wj: {theme_error}", file=sys.stderr)
+        return 2
+    if list_themes:
+        print_themes()
+        return 0
+    THEME_OVERRIDE = theme
     if mode is None:
         mode = os.environ.get("WJ_PICKER") or "tui"
     mode = mode.strip().lower()

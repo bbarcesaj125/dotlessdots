@@ -1,0 +1,11 @@
+# wj TUI appearance. Built-in themes: run `wj --list-themes`.
+# Precedence: --theme=<name> > WJ_THEME > this file > "terminal".
+theme = "terminal"
+
+# Optional per-role overrides on top of the chosen theme.
+# Values: #rrggbb (or "default" for the terminal's own fg/bg).
+# Roles: bg, fg, muted, accent, border, selected_bg, selected_fg, match,
+#        finished, progress, error, favorite.
+[colors]
+# accent = "#fab283"
+# selected_bg = "#283457"
