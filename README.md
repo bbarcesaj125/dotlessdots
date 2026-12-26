@@ -55,7 +55,7 @@ working tree and the `dotfiles` wrapper as the Git frontend.
 | `rsyncvps` | VPS backup helper |
 | `vid-download` | Downloads a clipboard `yt-dlp` command |
 | `iptv` | Small command-line IPTV client for public subscriptions |
-| `wj` | Watch journal for mpv: quick-watch folders with pins/favorites, recent picks, progress, Drive snapshots |
+| `wj` | Watch journal for mpv: custom TUI (thumbnails, quick watch, pins/favorites) plus fzf mode and Drive snapshots |
 | `img-pdf` | Build a document-like PDF from images |
 | `ovh-debian-bootstrap` | Harden a fresh OVH Debian VPS |
 | `dotfiles` | Git wrapper for the bare repository |

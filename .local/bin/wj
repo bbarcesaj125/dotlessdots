@@ -15,7 +15,10 @@ Set WJ_DB / WJ_BACKUP to override either path (used by the test suite).
 
 from __future__ import annotations
 
+import base64
+import curses
 import hashlib
+import io
 import json
 import os
 import re
@@ -25,7 +28,9 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import unicodedata
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -37,6 +42,7 @@ DEFAULT_DB = Path.home() / "Projects" / "machine-priv" / "watch-journal" / "jour
 DEFAULT_BACKUP = Path.home() / "Drive" / "Backups" / "watch-journal" / "journal.db"
 DEFAULT_WATCH_LATER = Path.home() / ".config" / "mpv" / "watch_later"
 RECENT_DIR_LIMIT = 20
+PICKER_MODE = "tui"
 
 VIDEO_EXTS = {
     ".3gp", ".asf", ".avi", ".divx", ".flv", ".m2ts", ".m4v", ".mkv", ".mov",
@@ -105,9 +111,17 @@ usage:
                           (close mpv first; default source is the backup)
   wj -h, --help           this help
 
-picker keys: enter picks, left arrow / esc goes back (or quits on the first
-screen), alt-p toggles pin, alt-f toggles favorite. After mpv closes, the
-picker you launched the file from reopens with refreshed progress.
+picker modes (wj, wj files, wj <dir>):
+  default              custom TUI: arrow-key back, clickable [← Back],
+                       thumbnail preview, fuzzy filter, alt-p/alt-f/alt-t,
+                       mouse support, stays open after mpv closes
+  --picker=fzf, --fzf  terminal fzf pickers (previous behavior)
+  --picker=tui          force the TUI; WJ_PICKER=tui|fzf sets the default
+
+TUI keys: up/down move, enter plays, left arrow/esc goes back (or quits on
+the first screen), type to filter, backspace edits the filter, alt-p pin,
+alt-f favorite, alt-t preview toggle, ctrl-l redraw, ctrl-c quit. A click on
+[← Back] goes back; clicking a row selects it, double-click plays.
 
 mpv records automatically through ~/.config/mpv/scripts/watch-journal.lua.
 A snapshot is also written when an mpv session ends and after changes made
@@ -755,7 +769,7 @@ def dirs_toggle_binding(order_file: str) -> str:
 # =============================================================================
 
 
-def pick_dir_loop(root_arg: str) -> int | None:
+def fzf_pick_dir_loop(root_arg: str) -> int | None:
     """Folder episode list; loops after mpv exits. None means back."""
     root = root_arg
     while True:
@@ -778,12 +792,12 @@ def pick_dir_loop(root_arg: str) -> int | None:
         # in-progress item or the next unwatched episode.
 
 
-def pick_dirs_loop(start_dir: str | None = None) -> int:
+def fzf_pick_dirs_loop(start_dir: str | None = None) -> int:
     """Quick-watch folder picker loop; optionally open start_dir's list first."""
     next_dir = start_dir
     while True:
         if next_dir is not None:
-            result = pick_dir_loop(next_dir)
+            result = fzf_pick_dir_loop(next_dir)
             next_dir = None
             if result is not None:
                 return result
@@ -822,7 +836,7 @@ def pick_dirs_loop(start_dir: str | None = None) -> int:
         next_dir = key
 
 
-def pick_files_loop() -> int:
+def fzf_pick_files_loop() -> int:
     """Recent files/URLs picker; loops after mpv exits. Back quits."""
     while True:
         entries = recent_entries()
@@ -840,6 +854,1089 @@ def pick_files_loop() -> int:
             return 1
         if run_mpv(entry) is None:
             return 1
+
+
+# =============================================================================
+# TUI picker (default)
+# =============================================================================
+
+
+def char_width(ch: str) -> int:
+    if unicodedata.combining(ch) or ch in ("\u200b", "\ufe0f", "\u200d"):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def text_cells(text: str) -> int:
+    return sum(char_width(ch) for ch in text)
+
+
+def clip_cells(text: str, width: int) -> str:
+    out = []
+    used = 0
+    for ch in text:
+        cw = char_width(ch)
+        if used + cw > width:
+            break
+        out.append(ch)
+        used += cw
+    return "".join(out)
+
+
+def truncate_cells(text: str, width: int) -> str:
+    if width <= 0:
+        return ""
+    if text_cells(text) <= width:
+        return text
+    if width == 1:
+        return "…"
+    return clip_cells(text, width - 1) + "…"
+
+
+def pad_cells(text: str, width: int) -> str:
+    clipped = clip_cells(text, width)
+    return clipped + " " * max(0, width - text_cells(clipped))
+
+
+def fuzzy_match(query: str, text: str) -> set[int] | None:
+    """Case-insensitive subsequence match; space-separated terms are ANDed.
+
+    Returns the set of character indices in text to highlight, or None.
+    """
+    terms = query.casefold().split()
+    if not terms:
+        return set()
+    lowered: list[str] = []
+    origin: list[int] = []
+    for index, ch in enumerate(text):
+        for part in ch.casefold():
+            lowered.append(part)
+            origin.append(index)
+    low = "".join(lowered)
+    hits: set[int] = set()
+    for term in terms:
+        start = 0
+        for ch in term:
+            found = low.find(ch, start)
+            if found < 0:
+                return None
+            hits.add(origin[found])
+            start = found + 1
+    return hits
+
+
+def tui_dirs_rows(entries: list[dict]) -> list[dict]:
+    statuses = []
+    for item in entries:
+        if item["missing"]:
+            statuses.append("! missing")
+        elif item.get("latest"):
+            statuses.append(status_pair(item["latest"])[0])
+        else:
+            statuses.append("· no plays")
+    width = max((text_cells(st) for st in statuses), default=0)
+    rows = []
+    for item, st in zip(entries, statuses):
+        pin = "📌" if item["pinned"] else "  "
+        star = "★" if item["favorite"] else " "
+        when = rel_time(item["last_opened"]) if item["last_opened"] else "never"
+        gap = " " * max(0, width - text_cells(st))
+        text = f"{pin}{star}  {compact_dir(item['path'])}  {st}{gap}  {when}"
+        rows.append({"key": item["path"], "text": text, "entry": item})
+    return rows
+
+
+def tui_dir_rows(entries: list[dict]) -> list[dict]:
+    statuses = [status_pair(entry)[0] for entry in entries]
+    width = max((text_cells(st) for st in statuses), default=0)
+    rows = []
+    for entry, st in zip(entries, statuses):
+        when = rel_time(entry["last_played"]) if entry.get("last_played") else "never"
+        gap = " " * max(0, width - text_cells(st))
+        text = f"{st}{gap}  {sanitize(entry['name'])}  {when}"
+        rows.append({"key": entry["key"], "text": text, "entry": entry})
+    return rows
+
+
+def tui_file_rows(entries: list[dict]) -> list[dict]:
+    statuses = [status_pair(entry)[0] for entry in entries]
+    width = max((text_cells(st) for st in statuses), default=0)
+    rows = []
+    for entry, st in zip(entries, statuses):
+        name = truncate_cells(sanitize(entry["name"]), 70)
+        if entry["kind"] == "url":
+            where = urlparse(entry["key"]).netloc or "url"
+        else:
+            where = compact_dir(entry["dir"] or "")
+        gap = " " * max(0, width - text_cells(st))
+        text = f"{st}{gap}  {name}  {where}  {rel_time(entry['last_played'])}"
+        rows.append({"key": entry["key"], "text": text, "entry": entry})
+    return rows
+
+
+# --- Thumbnails -------------------------------------------------------------
+
+_thumb_lock = threading.Lock()
+_thumb_pending: set[str] = set()
+
+
+def thumb_dir() -> Path:
+    override = os.environ.get("WJ_CACHE")
+    if override:
+        return Path(override).expanduser() / "thumbs"
+    base = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
+    return base / "wj" / "thumbs"
+
+
+def thumb_cache_path(file_path: str) -> Path | None:
+    try:
+        st = os.stat(file_path)
+    except OSError:
+        return None
+    digest = hashlib.sha1(
+        f"{file_path}|{st.st_mtime_ns}|{st.st_size}".encode()
+    ).hexdigest()[:20]
+    return thumb_dir() / f"{digest}.png"
+
+
+def generate_thumb(file_path: str, dest: Path) -> bool:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(f".{dest.name}.{os.getpid()}.{threading.get_ident()}.tmp.png")
+    try:
+        res = subprocess.run(
+            [
+                "ffmpegthumbnailer", "-i", file_path, "-o", str(tmp),
+                "-s", "360", "-q", "8", "-t", "10%",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=30,
+        )
+        if res.returncode == 0 and tmp.exists() and tmp.stat().st_size > 0:
+            os.replace(tmp, dest)
+            return True
+    except (OSError, subprocess.SubprocessError):
+        pass
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+    return False
+
+
+def _thumb_worker(file_path: str, dest: Path) -> None:
+    try:
+        generate_thumb(file_path, dest)
+    finally:
+        with _thumb_lock:
+            _thumb_pending.discard(str(dest))
+
+
+def request_thumbnail(file_path: str | None) -> Path | None:
+    """Return a cached thumbnail, or schedule generation and return None."""
+    if not file_path:
+        return None
+    try:
+        dest = thumb_cache_path(file_path)
+    except OSError:
+        return None
+    if dest is None:
+        return None
+    if dest.exists():
+        return dest
+    if not shutil.which("ffmpegthumbnailer"):
+        return None
+    with _thumb_lock:
+        if str(dest) not in _thumb_pending:
+            _thumb_pending.add(str(dest))
+            threading.Thread(
+                target=_thumb_worker, args=(file_path, dest), daemon=True
+            ).start()
+    return None
+
+
+def fit_image(thumb_path: Path, cols: int, rows: int):
+    """Fit a thumbnail to cols x (rows*2) pixels; returns a Pillow RGB image."""
+    if cols < 2 or rows < 1:
+        return None
+    try:
+        from PIL import Image
+    except ImportError:
+        return None
+    try:
+        with Image.open(thumb_path) as source:
+            image = source.convert("RGB")
+    except Exception:
+        return None
+    box = (cols, rows * 2)
+    image.thumbnail(box, Image.LANCZOS)
+    canvas = Image.new("RGB", box, (0, 0, 0))
+    canvas.paste(image, ((box[0] - image.width) // 2, (box[1] - image.height) // 2))
+    return canvas
+
+
+def image_to_png_bytes(image) -> bytes:
+    buf = io.BytesIO()
+    image.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def kitty_transmit_sequence(
+    png: bytes, image_id: int, cols: int, rows: int, row: int, col: int
+) -> str:
+    """Build the kitty graphics protocol sequence placing a PNG at a cell."""
+    data = base64.standard_b64encode(png).decode("ascii")
+    chunks = [data[i:i + 3072] for i in range(0, len(data), 3072)] or [""]
+    out = [f"\x1b[{row + 1};{col + 1}H"]
+    for index, chunk in enumerate(chunks):
+        last = index == len(chunks) - 1
+        if index == 0:
+            out.append(
+                f"\x1b_Gf=100,t=d,a=T,q=2,i={image_id},c={cols},r={rows},"
+                f"m={0 if last else 1};{chunk}\x1b\\"
+            )
+        else:
+            out.append(f"\x1b_Gm={0 if last else 1};{chunk}\x1b\\")
+    return "".join(out)
+
+
+def kitty_delete_sequence(image_id: int | None = None) -> str:
+    if image_id is None:
+        return "\x1b_Ga=d,d=A,q=2;\x1b\\"
+    return f"\x1b_Ga=d,d=I,i={image_id},q=2;\x1b\\"
+
+
+_XTERM_LEVELS = (0, 95, 135, 175, 215, 255)
+
+
+def _build_xterm_palette() -> list[tuple[int, int, int]]:
+    base = [
+        (0, 0, 0), (128, 0, 0), (0, 128, 0), (128, 128, 0),
+        (0, 0, 128), (128, 0, 128), (0, 128, 128), (192, 192, 192),
+        (128, 128, 128), (255, 0, 0), (0, 255, 0), (255, 255, 0),
+        (0, 0, 255), (255, 0, 255), (0, 255, 255), (255, 255, 255),
+    ]
+    palette = list(base)
+    for r in _XTERM_LEVELS:
+        for g in _XTERM_LEVELS:
+            for b in _XTERM_LEVELS:
+                palette.append((r, g, b))
+    for index in range(24):
+        value = 8 + index * 10
+        palette.append((value, value, value))
+    return palette
+
+
+XTERM_PALETTE = _build_xterm_palette()
+
+
+def quantize_blocks(image) -> list[list[tuple[int, int]]]:
+    """Quantize an RGB image to xterm-256 half-block pairs (top, bottom)."""
+    from PIL import Image
+    width, height = image.size
+    palette_img = Image.new("P", (1, 1))
+    flat: list[int] = []
+    for rgb in XTERM_PALETTE:
+        flat.extend(rgb)
+    flat.extend([0] * (768 - len(flat)))
+    palette_img.putpalette(flat)
+    quantized = image.quantize(palette=palette_img, dither=Image.Dither.NONE)
+    pixels = quantized.load()
+    blocks: list[list[tuple[int, int]]] = []
+    for row in range(height // 2):
+        line = []
+        for col in range(width):
+            line.append((pixels[col, row * 2], pixels[col, row * 2 + 1]))
+        blocks.append(line)
+    return blocks
+
+
+# --- TUI state model --------------------------------------------------------
+
+
+class TuiScreen:
+    def __init__(self, kind: str, root: str | None = None):
+        self.kind = kind  # dirs | folder | files
+        self.root = root
+        self.query = ""
+        self.entries: list[dict] = []
+        self.rows: list[dict] = []
+        self.cursor = 0
+        self.offset = 0
+        self.default_cursor = 0
+
+
+class TuiApp:
+    def __init__(self, start_dir: str | None = None, files_only: bool = False):
+        self.stack: list[TuiScreen] = []
+        self.running = True
+        self.exit_code = 0
+        self.message = ""
+        self.preview_on = True
+        if files_only:
+            self.stack.append(TuiScreen("files"))
+        else:
+            self.stack.append(TuiScreen("dirs"))
+            if start_dir is not None:
+                root = canonical_dir(start_dir)
+                if os.path.isdir(root):
+                    self.stack.append(TuiScreen("folder", root))
+        for screen in self.stack:
+            self._load(screen, initial=True)
+
+    @property
+    def screen(self) -> TuiScreen:
+        return self.stack[-1]
+
+    def current_row(self) -> dict | None:
+        s = self.screen
+        if 0 <= s.cursor < len(s.rows):
+            return s.rows[s.cursor]
+        return None
+
+    def _load(self, screen: TuiScreen, initial: bool = False, default: bool = True) -> None:
+        prev_key = None
+        if screen.rows and 0 <= screen.cursor < len(screen.rows):
+            prev_key = screen.rows[screen.cursor]["key"]
+        if screen.kind == "dirs":
+            screen.entries = ordered_dirs()
+            all_rows = tui_dirs_rows(screen.entries)
+            default_idx = dirs_default_index(screen.entries) - 1
+        elif screen.kind == "folder":
+            if initial:
+                touch_dir_path(screen.root, increment=0)
+            entries, root = list_dir_entries(screen.root)
+            screen.root = root
+            screen.entries = entries
+            all_rows = tui_dir_rows(entries)
+            default_idx = default_index(entries) - 1
+        else:
+            screen.entries = recent_entries()
+            all_rows = tui_file_rows(screen.entries)
+            default_idx = 0
+        screen.default_cursor = max(0, default_idx)
+        rows = []
+        has_query = bool(screen.query.strip())
+        for row in all_rows:
+            if has_query:
+                hits = fuzzy_match(screen.query, row["text"])
+                if hits is None:
+                    continue
+                rows.append({**row, "hits": hits})
+            else:
+                rows.append({**row, "hits": set()})
+        screen.rows = rows
+        if not rows:
+            screen.cursor = 0
+            screen.offset = 0
+            return
+        if default and not has_query and not initial:
+            screen.cursor = min(screen.default_cursor, len(rows) - 1)
+        elif default and initial and not has_query:
+            screen.cursor = min(screen.default_cursor, len(rows) - 1)
+        elif prev_key is not None:
+            found = next(
+                (i for i, row in enumerate(rows) if row["key"] == prev_key), None
+            )
+            screen.cursor = found if found is not None else min(screen.cursor, len(rows) - 1)
+        else:
+            screen.cursor = min(screen.cursor, len(rows) - 1)
+
+    def _apply_filter(self) -> None:
+        self._load(self.screen, default=False)
+        self.screen.cursor = 0
+        self.screen.offset = 0
+
+    def move(self, delta: int) -> None:
+        s = self.screen
+        if s.rows:
+            s.cursor = max(0, min(len(s.rows) - 1, s.cursor + delta))
+
+    def page(self, direction: int, size: int) -> None:
+        self.move(direction * max(1, size))
+
+    def first(self) -> None:
+        self.screen.cursor = 0
+
+    def last(self) -> None:
+        s = self.screen
+        if s.rows:
+            s.cursor = len(s.rows) - 1
+
+    def append_query(self, text: str) -> None:
+        self.screen.query += text
+        self._apply_filter()
+
+    def backspace_query(self) -> None:
+        s = self.screen
+        if not s.query:
+            return
+        s.query = s.query[:-1]
+        self._apply_filter()
+
+    def clear_query(self) -> None:
+        if self.screen.query:
+            self.screen.query = ""
+            self._load(self.screen, default=True)
+
+    def toggle_preview(self) -> None:
+        self.preview_on = not self.preview_on
+
+    def toggle_flag(self, anchor: str) -> None:
+        s = self.screen
+        if s.kind != "dirs":
+            return
+        row = self.current_row()
+        if not row:
+            return
+        value = toggle_dir_flag(row["key"], anchor)
+        if value is None:
+            self.message = "cannot update folder"
+            return
+        if anchor == "pin":
+            self.message = "pinned" if value else "unpinned"
+        else:
+            self.message = "favorited" if value else "unfavorited"
+        self._load(s, default=False)
+
+    def go_back(self) -> None:
+        if len(self.stack) <= 1:
+            self.running = False
+            return
+        self.stack.pop()
+        top = self.screen
+        self._load(top, default=not top.query.strip())
+
+    def activate(self) -> tuple[str, dict] | None:
+        s = self.screen
+        row = self.current_row()
+        if not row:
+            return None
+        if s.kind == "dirs":
+            path = row["key"]
+            if not os.path.isdir(path):
+                self.message = f"missing folder: {compact_dir(path)}"
+                return None
+            folder = TuiScreen("folder", path)
+            self.stack.append(folder)
+            self._load(folder, initial=True)
+            self.message = ""
+            return None
+        entry = row["entry"]
+        if entry["kind"] == "file" and not os.path.exists(entry["key"]):
+            self.message = f"missing file: {sanitize(entry['name'])}"
+            return None
+        return ("play", entry)
+
+    def after_mpv(self) -> None:
+        self.message = ""
+        self._load(self.screen, default=not self.screen.query.strip())
+
+
+def preview_target(screen: TuiScreen, row: dict | None) -> dict | None:
+    """Return {'file': path or None, 'info': [text lines]} for a row."""
+    if row is None:
+        return None
+    entry = row["entry"]
+    if screen.kind == "dirs":
+        path = entry["path"]
+        latest = entry.get("latest")
+        file_path = None
+        if latest and latest.get("kind") == "file" and os.path.isfile(latest["key"]):
+            file_path = latest["key"]
+        elif not entry["missing"]:
+            try:
+                with os.scandir(path) as scan:
+                    names = sorted(
+                        (
+                            item.name
+                            for item in scan
+                            if item.is_file()
+                            and os.path.splitext(item.name)[1].lower() in VIDEO_EXTS
+                        ),
+                        key=natural_key,
+                    )
+                if names:
+                    file_path = os.path.join(path, names[0])
+            except OSError:
+                pass
+        if entry["missing"]:
+            status = "! missing"
+        elif latest:
+            status = status_pair(latest)[0]
+        else:
+            status = "· no plays"
+        opened = rel_time(entry["last_opened"]) if entry["last_opened"] else "never"
+        info = [compact_dir(path), status, f"last opened {opened}"]
+        if latest:
+            info.append(f"latest: {sanitize(latest['name'])}")
+        return {"file": file_path, "info": info}
+    if screen.kind == "folder":
+        file_path = entry["key"] if entry.get("kind") == "file" and os.path.isfile(entry["key"]) else None
+        when = rel_time(entry["last_played"]) if entry.get("last_played") else "never"
+        return {
+            "file": file_path,
+            "info": [
+                sanitize(entry["name"]),
+                status_pair(entry)[0],
+                f"last played {when}",
+                compact_dir(screen.root or ""),
+            ],
+        }
+    file_path = entry["key"] if entry.get("kind") == "file" and os.path.isfile(entry["key"]) else None
+    when = rel_time(entry["last_played"])
+    if entry["kind"] == "url":
+        info = [sanitize(entry["name"]), status_pair(entry)[0], f"last played {when}", entry["key"]]
+    else:
+        info = [sanitize(entry["name"]), status_pair(entry)[0], f"last played {when}", compact_dir(entry["dir"] or "")]
+    return {"file": file_path, "info": info}
+
+
+# --- TUI renderer and loop --------------------------------------------------
+
+
+def tui_graphics_mode() -> str:
+    override = os.environ.get("WJ_GRAPHICS")
+    if override in ("kitty", "blocks", "none"):
+        return override
+    return "kitty" if os.environ.get("KITTY_WINDOW_ID") else "blocks"
+
+
+def tui_layout(stack_depth: int, height: int, width: int, preview_on: bool) -> dict:
+    list_top = 2
+    list_height = max(0, height - 3)
+    show_preview = bool(preview_on and width >= 84 and height >= 14 and list_height >= 6)
+    preview_width = 0
+    image_rows = 0
+    if show_preview:
+        preview_width = min(50, max(34, int(width * 0.40)))
+        if width - preview_width - 2 < 40:
+            preview_width = width - 42
+        if preview_width < 28:
+            show_preview = False
+    if show_preview:
+        sep_x = width - preview_width - 2
+        list_width = sep_x
+        preview_x = sep_x + 2
+        inner_width = width - preview_x - 1
+        image_rows = max(3, min(list_height - 3, int(list_height * 0.62)))
+    else:
+        sep_x = None
+        list_width = width
+        preview_x = None
+        inner_width = 0
+    label = "[← Back]" if stack_depth > 1 else "[← Quit]"
+    label_width = text_cells(label)
+    back_x0 = max(0, width - label_width - 1)
+    back_x1 = min(width - 1, back_x0 + label_width - 1)
+    return {
+        "h": height, "w": width, "list_top": list_top,
+        "list_height": list_height, "list_width": list_width,
+        "show_preview": show_preview, "sep_x": sep_x,
+        "preview_x": preview_x, "preview_width": inner_width,
+        "image_y": list_top, "image_rows": image_rows,
+        "back_x0": back_x0, "back_x1": back_x1,
+    }
+
+
+_tui_color_pairs: dict[tuple[int, int], int] = {}
+_tui_next_pair = 1
+
+
+def _tui_pair(fg: int, bg: int) -> int:
+    global _tui_next_pair
+    key = (fg, bg)
+    existing = _tui_color_pairs.get(key)
+    if existing is not None:
+        return existing
+    limit = min(curses.COLOR_PAIRS - 1, 60000)
+    if _tui_next_pair >= limit:
+        return 0
+    try:
+        curses.init_pair(_tui_next_pair, fg, bg)
+    except curses.error:
+        return 0
+    pid = _tui_next_pair
+    _tui_next_pair += 1
+    _tui_color_pairs[key] = pid
+    return pid
+
+
+class TuiRenderer:
+    def __init__(self):
+        self.stdscr = None
+        self.graphics = tui_graphics_mode()
+        self.layout_info = tui_layout(1, 24, 80, True)
+        self.kitty_key = None
+        self.kitty_id = None
+        self.blocks_key = None
+        self.blocks_data = None
+        self.last_preview_file = None
+        self.last_preview_ready = False
+
+    def reset_after_suspend(self) -> None:
+        self.kitty_key = None
+        self.kitty_id = None
+        self.blocks_key = None
+        self.blocks_data = None
+        self.last_preview_file = None
+        self.last_preview_ready = False
+
+    def close_kitty(self) -> None:
+        if self.kitty_id is not None:
+            try:
+                sys.stdout.write(kitty_delete_sequence(self.kitty_id))
+                sys.stdout.flush()
+            except OSError:
+                pass
+            self.kitty_id = None
+        self.kitty_key = None
+
+    def needs_redraw(self, app: TuiApp) -> bool:
+        row = app.current_row()
+        target = preview_target(app.screen, row) if row is not None else None
+        file_path = target["file"] if target else None
+        ready = False
+        if file_path:
+            try:
+                cached = thumb_cache_path(file_path)
+                ready = cached is not None and cached.exists()
+            except OSError:
+                ready = False
+        return file_path != self.last_preview_file or ready != self.last_preview_ready
+
+    def _draw_clipped(self, y: int, x: int, text: str, width: int, attr: int = 0) -> None:
+        clipped = clip_cells(text, width)
+        if not clipped:
+            return
+        try:
+            self.stdscr.addstr(y, x, clipped, attr)
+        except curses.error:
+            pass
+
+    def _draw_row(self, y: int, width: int, row: dict, selected: bool) -> None:
+        base = curses.A_REVERSE if selected else 0
+        hit_attr = base | curses.A_BOLD | curses.A_UNDERLINE
+        col = 0
+        for index, ch in enumerate(row["text"]):
+            cw = char_width(ch)
+            if cw == 0:
+                continue
+            if col + cw > width:
+                break
+            attr = hit_attr if index in row["hits"] else base
+            try:
+                self.stdscr.addstr(y, col, ch, attr)
+            except curses.error:
+                pass
+            col += cw
+        if col < width:
+            try:
+                self.stdscr.addstr(y, col, " " * (width - col), base)
+            except curses.error:
+                pass
+
+    def _draw_kitty(self, thumb_path: Path, file_path: str, layout: dict) -> None:
+        key = (str(thumb_path), layout["image_rows"], layout["preview_width"])
+        if key == self.kitty_key:
+            return
+        self.close_kitty()
+        cols = layout["preview_width"]
+        rows = layout["image_rows"]
+        if cols < 2 or rows < 1:
+            return
+        image = fit_image(thumb_path, cols, rows)
+        if image is None:
+            return
+        png = image_to_png_bytes(image)
+        image_id = (
+            int(hashlib.sha1(f"{file_path}|{thumb_path}|{cols}x{rows}".encode()).hexdigest()[:7], 16)
+            % 0x7FFFFFFF
+        ) + 1
+        try:
+            sys.stdout.write(
+                kitty_transmit_sequence(
+                    png, image_id, cols, rows, layout["image_y"], layout["preview_x"]
+                )
+            )
+            sys.stdout.flush()
+            self.kitty_key = key
+            self.kitty_id = image_id
+        except OSError:
+            pass
+
+    def _draw_blocks(self, win, thumb_path: Path, layout: dict) -> None:
+        if not curses.has_colors() or curses.COLORS < 256:
+            return
+        key = (str(thumb_path), layout["image_rows"], layout["preview_width"])
+        if key != self.blocks_key:
+            image = fit_image(thumb_path, layout["preview_width"], layout["image_rows"])
+            if image is None:
+                return
+            try:
+                self.blocks_data = quantize_blocks(image)
+            except Exception:
+                self.blocks_data = None
+                return
+            self.blocks_key = key
+        if not self.blocks_data:
+            return
+        y0 = layout["image_y"]
+        x0 = layout["preview_x"]
+        for row_index, line in enumerate(self.blocks_data):
+            for col_index, (top, bottom) in enumerate(line):
+                pid = _tui_pair(top, bottom)
+                attr = curses.color_pair(pid) if pid else 0
+                try:
+                    win.addstr(y0 + row_index, x0 + col_index, "▀", attr)
+                except curses.error:
+                    pass
+
+    def draw(self, app: TuiApp) -> None:
+        win = self.stdscr
+        if win is None:
+            return
+        height, width = win.getmaxyx()
+        layout = tui_layout(len(app.stack), height, width, app.preview_on)
+        self.layout_info = layout
+        if height < 8 or width < 34:
+            try:
+                win.erase()
+                win.addstr(0, 0, "wj: terminal too small")
+                win.refresh()
+            except curses.error:
+                pass
+            self.close_kitty()
+            return
+        screen = app.screen
+        try:
+            win.erase()
+        except curses.error:
+            pass
+        titles = {
+            "dirs": "Quick watch",
+            "files": "Recent files",
+            "folder": shorten(screen.root or "Folder"),
+        }
+        title = "wj · " + titles.get(screen.kind, "")
+        label = "[← Back]" if len(app.stack) > 1 else "[← Quit]"
+        self._draw_clipped(0, 0, title, max(0, layout["back_x0"] - 2), curses.A_BOLD)
+        try:
+            win.addstr(0, layout["back_x0"], label, curses.A_REVERSE | curses.A_BOLD)
+        except curses.error:
+            pass
+        # Filter line
+        count_text = f"{screen.cursor + 1}/{len(screen.rows)}" if screen.rows else ""
+        count_width = len(count_text) + 1 if count_text else 0
+        filter_width = max(1, width - 2 - count_width)
+        self._draw_clipped(1, 0, "> ", 2, curses.A_BOLD)
+        if screen.query:
+            self._draw_clipped(1, 2, screen.query + "▏", filter_width, 0)
+        else:
+            self._draw_clipped(1, 2, "type to filter…", filter_width, curses.A_DIM)
+        if count_text:
+            self._draw_clipped(1, max(2, width - len(count_text) - 1), count_text, len(count_text), curses.A_DIM)
+        # List
+        top = layout["list_top"]
+        list_height = layout["list_height"]
+        list_width = layout["list_width"]
+        if not screen.rows:
+            if screen.query.strip():
+                empty = f"no matches for “{screen.query}”"
+            elif screen.kind == "dirs":
+                empty = "no folders yet — play something in mpv or pin one with 'wj pin <dir>'"
+            elif screen.kind == "files":
+                empty = "nothing recorded yet — play something in mpv first"
+            else:
+                empty = f"no videos or history in {shorten(screen.root or '')}"
+            self._draw_clipped(top, 0, empty, list_width, curses.A_DIM)
+        else:
+            if screen.cursor < screen.offset:
+                screen.offset = screen.cursor
+            if screen.cursor >= screen.offset + list_height:
+                screen.offset = screen.cursor - list_height + 1
+            screen.offset = max(0, min(screen.offset, max(0, len(screen.rows) - list_height)))
+            for i in range(min(list_height, len(screen.rows) - screen.offset)):
+                y = top + i
+                row = screen.rows[screen.offset + i]
+                selected = (screen.offset + i) == screen.cursor
+                self._draw_row(y, list_width, row, selected)
+        # Preview
+        row = app.current_row()
+        target = preview_target(screen, row) if row is not None else None
+        file_path = target["file"] if target else None
+        thumb_path = request_thumbnail(file_path) if file_path else None
+        self.last_preview_file = file_path
+        self.last_preview_ready = thumb_path is not None
+        if layout["show_preview"]:
+            sep_x = layout["sep_x"]
+            px = layout["preview_x"]
+            pw = layout["preview_width"]
+            for y in range(1, height - 1):
+                try:
+                    win.addstr(y, sep_x, "│", curses.A_DIM)
+                except curses.error:
+                    pass
+            if thumb_path is not None and self.graphics == "blocks":
+                self._draw_blocks(win, thumb_path, layout)
+            elif file_path and thumb_path is None:
+                self._draw_clipped(top + 1, px, "generating preview…", pw, curses.A_DIM)
+            elif not file_path:
+                self._draw_clipped(top + 1, px, "no thumbnail", pw, curses.A_DIM)
+            info = target["info"] if target else ["no selection"]
+            info_y = top + layout["image_rows"] + 1
+            for j, line in enumerate(info):
+                if info_y + j >= height - 1:
+                    break
+                self._draw_clipped(info_y + j, px, line, pw, curses.A_BOLD if j == 0 else 0)
+            if thumb_path is not None and self.graphics == "none":
+                self._draw_clipped(top + 1, px, "preview image off", pw, curses.A_DIM)
+        # Footer
+        footer = app.message or (
+            "↑↓ move · enter play · ←/esc back · alt-p pin · alt-f fav "
+            "· alt-t preview · ctrl-c quit"
+        )
+        self._draw_clipped(height - 1, 0, footer, width, curses.A_DIM | curses.A_BOLD)
+        try:
+            win.refresh()
+        except curses.error:
+            pass
+        if layout["show_preview"] and thumb_path is not None and file_path:
+            if self.graphics == "kitty":
+                self._draw_kitty(thumb_path, file_path, layout)
+            else:
+                self.close_kitty()
+        else:
+            self.close_kitty()
+
+
+def _enable_tui_mouse() -> None:
+    try:
+        curses.mousemask(curses.ALL_MOUSE_EVENTS | getattr(curses, "REPORT_MOUSE_POSITION", 0))
+        curses.mouseinterval(200)
+    except curses.error:
+        pass
+
+
+def tui_read_key(win):
+    try:
+        key = win.get_wch()
+    except curses.error:
+        return None
+    if isinstance(key, int) and key == -1:
+        return None
+    return key
+
+
+def tui_handle_mouse(app: TuiApp, layout: dict, mx: int, my: int, bstate: int) -> tuple[str, dict] | None:
+    click_mask = (
+        getattr(curses, "BUTTON1_PRESSED", 0)
+        | getattr(curses, "BUTTON1_CLICKED", 0)
+        | getattr(curses, "BUTTON1_DOUBLE_CLICKED", 0)
+    )
+    screen = app.screen
+    if bstate & click_mask:
+        if my == 0 and layout["back_x0"] <= mx <= layout["back_x1"]:
+            app.go_back()
+            return None
+        top = layout["list_top"]
+        if top <= my < top + layout["list_height"]:
+            index = screen.offset + (my - top)
+            if 0 <= index < len(screen.rows):
+                screen.cursor = index
+                if bstate & getattr(curses, "BUTTON1_DOUBLE_CLICKED", 0):
+                    return app.activate()
+    wheel_up = getattr(curses, "BUTTON4_PRESSED", 0) | getattr(curses, "BUTTON4_CLICKED", 0)
+    wheel_down = getattr(curses, "BUTTON5_PRESSED", 0) | getattr(curses, "BUTTON5_CLICKED", 0)
+    if bstate & wheel_up:
+        app.move(-3)
+    elif bstate & wheel_down:
+        app.move(3)
+    return None
+
+
+def tui_handle_key(app: TuiApp, renderer: TuiRenderer, key, win) -> tuple[str, dict] | None:
+    if key is None:
+        return None
+    screen = app.screen
+    layout = renderer.layout_info
+    if key not in (curses.KEY_MOUSE,):
+        app.message = ""
+    if key in ("\n", "\r", curses.KEY_ENTER):
+        return app.activate()
+    if key == curses.KEY_UP:
+        app.move(-1)
+    elif key == curses.KEY_DOWN:
+        app.move(1)
+    elif key == curses.KEY_PPAGE:
+        app.page(-1, max(1, layout["list_height"] - 1))
+    elif key == curses.KEY_NPAGE:
+        app.page(1, max(1, layout["list_height"] - 1))
+    elif key == curses.KEY_HOME:
+        app.first()
+    elif key == curses.KEY_END:
+        app.last()
+    elif key in (curses.KEY_LEFT, 27, "\x1b"):
+        if key in (27, "\x1b"):
+            # Distinguish a lone Esc (back) from an Alt-<key> chord.
+            win.timeout(25)
+            try:
+                nxt = win.get_wch()
+            except curses.error:
+                nxt = None
+            finally:
+                win.timeout(80)
+            if isinstance(nxt, int) and nxt == -1:
+                nxt = None
+            if isinstance(nxt, str) and nxt in ("p", "P"):
+                app.toggle_flag("pin")
+                return None
+            if isinstance(nxt, str) and nxt in ("f", "F"):
+                app.toggle_flag("favorite")
+                return None
+            if isinstance(nxt, str) and nxt in ("t", "T"):
+                app.toggle_preview()
+                return None
+            if isinstance(nxt, str) and nxt in ("[", "O"):
+                # Some terminals/modes deliver arrows as raw ESC [ D / ESC O D
+                # instead of the keypad-translated KEY_LEFT.
+                win.timeout(25)
+                try:
+                    final = win.get_wch()
+                except curses.error:
+                    final = None
+                finally:
+                    win.timeout(80)
+                if final == "D":
+                    app.go_back()
+                return None
+            if nxt is not None:
+                return None
+        app.go_back()
+    elif key in (curses.KEY_BACKSPACE, "\x7f", "\b"):
+        app.backspace_query()
+    elif isinstance(key, str) and key == "\x15":
+        app.clear_query()
+    elif isinstance(key, str) and key == "\x0c":
+        if renderer.stdscr is not None:
+            try:
+                renderer.stdscr.clearok(True)
+            except curses.error:
+                pass
+        renderer.last_preview_file = None
+    elif isinstance(key, str) and key.isprintable() and key not in ("\x1b",):
+        app.append_query(key)
+    elif key == curses.KEY_MOUSE:
+        try:
+            _, mx, my, _, bstate = curses.getmouse()
+        except curses.error:
+            return None
+        return tui_handle_mouse(app, layout, mx, my, bstate)
+    elif key == curses.KEY_RESIZE:
+        renderer.last_preview_file = None
+    return None
+
+
+def tui_run(start_dir: str | None = None, files_only: bool = False) -> int:
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        print(
+            "wj: the TUI picker needs a terminal; use --picker=fzf (or WJ_PICKER=fzf) instead.",
+            file=sys.stderr,
+        )
+        return 1
+    app = TuiApp(start_dir=start_dir, files_only=files_only)
+    renderer = TuiRenderer()
+    stdscr = None
+    os.environ.setdefault("ESCDELAY", "25")
+    try:
+        try:
+            stdscr = curses.initscr()
+        except curses.error as exc:
+            print(f"wj: cannot start the TUI: {exc}", file=sys.stderr)
+            return 1
+        curses.noecho()
+        curses.cbreak()
+        stdscr.keypad(True)
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
+        if curses.has_colors():
+            try:
+                curses.start_color()
+                curses.use_default_colors()
+            except curses.error:
+                pass
+        _enable_tui_mouse()
+        stdscr.timeout(80)
+        renderer.stdscr = stdscr
+        dirty = True
+        while app.running:
+            if dirty or renderer.needs_redraw(app):
+                renderer.draw(app)
+                dirty = False
+            key = tui_read_key(stdscr)
+            if key is None:
+                continue
+            action = tui_handle_key(app, renderer, key, stdscr)
+            dirty = True
+            if action is not None and action[0] == "play":
+                entry = action[1]
+                renderer.close_kitty()
+                try:
+                    curses.def_prog_mode()
+                    curses.endwin()
+                except curses.error:
+                    pass
+                rc = run_mpv(entry)
+                try:
+                    curses.reset_prog_mode()
+                    stdscr.keypad(True)
+                    stdscr.timeout(80)
+                    _enable_tui_mouse()
+                except curses.error:
+                    pass
+                renderer.reset_after_suspend()
+                if rc is None:
+                    app.message = "mpv could not start"
+                    app.running = False
+                    app.exit_code = 1
+                else:
+                    app.after_mpv()
+        return app.exit_code
+    except KeyboardInterrupt:
+        return 130
+    finally:
+        renderer.close_kitty()
+        if stdscr is not None:
+            try:
+                curses.mousemask(0)
+            except curses.error:
+                pass
+            try:
+                curses.nocbreak()
+                stdscr.keypad(False)
+                curses.echo()
+                curses.curs_set(1)
+            except curses.error:
+                pass
+            try:
+                curses.endwin()
+            except curses.error:
+                pass
+
+
+def pick_dirs(start_dir: str | None = None) -> int:
+    if PICKER_MODE == "fzf":
+        return fzf_pick_dirs_loop(start_dir)
+    return tui_run(start_dir=start_dir)
+
+
+def pick_files() -> int:
+    if PICKER_MODE == "fzf":
+        return fzf_pick_files_loop()
+    return tui_run(files_only=True)
 
 
 def cmd_dirs_rows(args: list[str]) -> int:
@@ -867,19 +1964,20 @@ def cmd_dirs_rows(args: list[str]) -> int:
     return 0
 
 
-def cmd_toggle(args: list[str]) -> int:
-    """Hidden picker backend: _toggle pin|favorite <dir> (flips the flag)."""
-    if len(args) != 2 or args[0] not in ("pin", "favorite"):
-        return 2
-    field = "pinned" if args[0] == "pin" else "favorite"
-    path = canonical_dir(args[1])
+def toggle_dir_flag(raw_path: str, anchor: str) -> int | None:
+    """Flip pin/favorite for a folder; return the new value or None on failure."""
+    if anchor not in ("pin", "favorite"):
+        return None
+    field = "pinned" if anchor == "pin" else "favorite"
+    path = canonical_dir(raw_path)
     now = int(time.time())
     con = connect()
     with con:
         row = con.execute(f"SELECT {field} FROM dirs WHERE path=?", (path,)).fetchone()
         if row is None:
             if not os.path.isdir(path):
-                return 1
+                return None
+            value = 1
             con.execute(
                 "INSERT INTO dirs (path, last_opened, open_count, pinned, favorite, added_at) "
                 "VALUES (?, 0, 0, ?, ?, ?)",
@@ -891,12 +1989,20 @@ def cmd_toggle(args: list[str]) -> int:
                 ),
             )
         else:
+            value = 0 if row[field] else 1
             con.execute(
                 f"UPDATE dirs SET {field}=? WHERE path=?",
-                (0 if row[field] else 1, path),
+                (value, path),
             )
     auto_backup()
-    return 0
+    return value
+
+
+def cmd_toggle(args: list[str]) -> int:
+    """Hidden picker backend: _toggle pin|favorite <dir> (flips the flag)."""
+    if len(args) != 2 or args[0] not in ("pin", "favorite"):
+        return 2
+    return 0 if toggle_dir_flag(args[1], args[0]) is not None else 1
 
 
 def cmd_dir_flag(args: list[str], cmdname: str, field: str, value: int) -> int:
@@ -1105,9 +2211,48 @@ def cmd_record(args: list[str]) -> int:
     return 0
 
 
+def extract_picker_mode(argv: list[str]) -> tuple[str | None, list[str], str | None]:
+    """Pull --picker/--fzf/--tui out of argv so they work anywhere."""
+    mode = None
+    rest: list[str] = []
+    index = 0
+    while index < len(argv):
+        arg = argv[index]
+        if arg == "--fzf":
+            mode = "fzf"
+            index += 1
+        elif arg == "--tui":
+            mode = "tui"
+            index += 1
+        elif arg.startswith("--picker="):
+            mode = arg.split("=", 1)[1]
+            index += 1
+        elif arg == "--picker":
+            if index + 1 >= len(argv):
+                return mode, rest, "missing value for --picker"
+            mode = argv[index + 1]
+            index += 2
+        else:
+            rest.append(arg)
+            index += 1
+    return mode, rest, None
+
+
 def main(argv: list[str]) -> int:
+    global PICKER_MODE
+    mode, argv, error = extract_picker_mode(argv)
+    if error:
+        print(f"wj: {error}", file=sys.stderr)
+        return 2
+    if mode is None:
+        mode = os.environ.get("WJ_PICKER") or "tui"
+    mode = mode.strip().lower()
+    if mode not in ("tui", "fzf"):
+        print(f"wj: unknown picker mode '{mode}' (use tui or fzf)", file=sys.stderr)
+        return 2
+    PICKER_MODE = mode
     if not argv:
-        return pick_dirs_loop()
+        return pick_dirs()
     cmd = argv[0]
     if cmd in ("-h", "--help", "help"):
         print(HELP, end="")
@@ -1116,12 +2261,12 @@ def main(argv: list[str]) -> int:
         if len(argv) > 1:
             print("usage: wj", file=sys.stderr)
             return 2
-        return pick_dirs_loop()
+        return pick_dirs()
     if cmd == "files":
         if len(argv) > 1:
             print("usage: wj files", file=sys.stderr)
             return 2
-        return pick_files_loop()
+        return pick_files()
     if cmd == "pin":
         return cmd_dir_flag(argv[1:], "pin", "pinned", 1)
     if cmd == "unpin":
@@ -1153,7 +2298,7 @@ def main(argv: list[str]) -> int:
         if len(argv) > 1:
             print("usage: wj [dir]", file=sys.stderr)
             return 2
-        return pick_dirs_loop(cmd)
+        return pick_dirs(cmd)
     print(f"wj: not a directory or known command: {cmd}\nTry 'wj --help'.", file=sys.stderr)
     return 2
 
