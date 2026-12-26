@@ -1013,17 +1013,39 @@ def status_role(entry: dict) -> str:
     return "muted"
 
 
-def styled_row(key: str, parts: list[tuple[str, str]], entry: dict) -> dict:
-    """Build a row from (text, role) parts; text and per-char roles stay aligned."""
+def styled_row(key: str, parts: list[tuple], entry: dict) -> dict:
+    """Build a row from (text, role[, searchable]) parts.
+
+    Only the searchable chunk (the actual filename or folder path) is used
+    for filtering; status, markers and timestamps are display-only. The
+    search offset maps highlight indices back onto the display text.
+    """
     chunks = []
     roles: list[str] = []
-    for chunk, role in parts:
+    offset = 0
+    search_text = ""
+    search_offset = 0
+    for part in parts:
+        chunk, role = part[0], part[1]
+        searchable = bool(part[2]) if len(part) > 2 else False
         if not chunk:
             continue
+        if searchable and not search_text and chunk != "  ":
+            search_text = chunk
+            search_offset = offset
         chunks.append(chunk)
         roles.extend([role] * len(chunk))
+        offset += len(chunk)
+    if not search_text:
+        search_text = "".join(chunks)
+        search_offset = 0
     return {
-        "key": key, "text": "".join(chunks), "roles": roles, "entry": entry,
+        "key": key,
+        "text": "".join(chunks),
+        "roles": roles,
+        "search": search_text,
+        "search_offset": search_offset,
+        "entry": entry,
     }
 
 
@@ -1056,7 +1078,7 @@ def tui_dirs_rows(entries: list[dict]) -> list[dict]:
                     (pin, "accent" if item["pinned"] else "fg"),
                     (star, "favorite" if item["favorite"] else "fg"),
                     ("  ", "fg"),
-                    (compact_dir(item["path"]), "fg"),
+                    (compact_dir(item["path"]), "fg", True),
                     ("  ", "fg"),
                     (st, st_role),
                     (gap, "fg"),
@@ -1083,7 +1105,7 @@ def tui_dir_rows(entries: list[dict]) -> list[dict]:
                     (st, status_role(entry)),
                     (gap, "fg"),
                     ("  ", "fg"),
-                    (sanitize(entry["name"]), "fg"),
+                    (sanitize(entry["name"]), "fg", True),
                     ("  ", "fg"),
                     (when, "muted"),
                 ],
@@ -1111,7 +1133,7 @@ def tui_file_rows(entries: list[dict]) -> list[dict]:
                     (st, status_role(entry)),
                     (gap, "fg"),
                     ("  ", "fg"),
-                    (name, "fg"),
+                    (name, "fg", True),
                     ("  ", "fg"),
                     (where, "muted"),
                     ("  ", "fg"),
@@ -1567,11 +1589,14 @@ class TuiApp:
         if has_query:
             ranked = []
             for order, row in enumerate(all_rows):
-                matched = fuzzy_match(screen.query, row["text"])
+                search_text = row.get("search") or row["text"]
+                matched = fuzzy_match(screen.query, search_text)
                 if matched is None:
                     continue
                 score, hits = matched
-                ranked.append((-score, order, {**row, "hits": hits}))
+                offset = int(row.get("search_offset") or 0)
+                mapped = {offset + index for index in hits if offset + index < len(row["text"])}
+                ranked.append((-score, order, {**row, "hits": mapped}))
             # Best match first; equal scores keep the screen's original order.
             ranked.sort(key=lambda item: (item[0], item[1]))
             rows = [item[2] for item in ranked]
