@@ -57,6 +57,7 @@ working tree and the `dotfiles` wrapper as the Git frontend.
 | `vid-download` | Downloads a clipboard `yt-dlp` command |
 | `iptv` | Small command-line IPTV client for public subscriptions |
 | `wj` | Watch journal for mpv (Go): custom TUI (thumbnails, themes, quick watch, pins/favorites) plus fzf mode and Drive snapshots |
+| `wj-py` | Previous Python implementation of `wj`, kept as an alternative |
 | `img-pdf` | Build a document-like PDF from images |
 | `ovh-debian-bootstrap` | Harden a fresh OVH Debian VPS |
 | `dotfiles` | Git wrapper for the bare repository |
@@ -69,6 +70,8 @@ at `.local/bin/wj` is ignored by Git. Rebuild it with:
 ```bash
 cd ~/.local/src/wj && go build -o ~/.local/bin/wj .
 ```
+
+The earlier Python implementation is kept as `~/.local/bin/wj-py` (tracked).
 
 ## Local configuration
 
