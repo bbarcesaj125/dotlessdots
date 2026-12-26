@@ -105,8 +105,9 @@ usage:
                           (close mpv first; default source is the backup)
   wj -h, --help           this help
 
-quick watch keys: alt-p toggles pin, alt-f toggles favorite, enter opens the
-folder's episode list, esc cancels.
+picker keys: enter picks, left arrow / esc goes back (or quits on the first
+screen), alt-p toggles pin, alt-f toggles favorite. After mpv closes, the
+picker you launched the file from reopens with refreshed progress.
 
 mpv records automatically through ~/.config/mpv/scripts/watch-journal.lua.
 A snapshot is also written when an mpv session ends and after changes made
@@ -544,11 +545,16 @@ def watch_later_backed(path: str) -> bool:
     )
 
 
-def launch(entry: dict) -> int:
+def run_mpv(entry: dict) -> int | None:
+    """Play entry in mpv as a child process and return its exit status.
+
+    None means mpv could not be started (missing file/player). Keeping mpv a
+    child instead of exec'ing it lets the picker reopen afterwards.
+    """
     key = entry["key"]
     if entry["kind"] == "file" and not os.path.exists(key):
         print(f"wj: missing file: {key}", file=sys.stderr)
-        return 1
+        return None
     cmd = ["mpv"]
     # mpv's own watch_later wins when present; the journal only fills in when
     # it is missing (fresh cache, another machine, cleaned watch_later dir).
@@ -561,10 +567,21 @@ def launch(entry: dict) -> int:
         cmd.append(f"--start={float(entry['position']):.3f}")
     cmd += ["--", key]
     try:
-        os.execvp("mpv", cmd)
+        sys.stdout.flush()
+        sys.stderr.flush()
+        proc = subprocess.Popen(cmd)
+        try:
+            return proc.wait()
+        except KeyboardInterrupt:
+            # mpv receives the same terminal SIGINT; give it a moment to exit
+            # cleanly before the picker redraws.
+            try:
+                return proc.wait(timeout=3)
+            except (subprocess.TimeoutExpired, KeyboardInterrupt):
+                return 130
     except FileNotFoundError:
         print("wj: mpv not found", file=sys.stderr)
-        return 1
+        return None
 
 
 def run_fzf(
@@ -577,7 +594,9 @@ def run_fzf(
         "fzf", "--ansi", "--no-sort", "--delimiter=\t", "--with-nth=1",
         "--height=~50%", "--prompt=watch > ", "--header=" + header,
     ]
-    binds = []
+    # Left arrow (and Alt-Left) act as the visible "back" control; Esc keeps
+    # fzf's built-in abort behavior. Up/Down still navigate rows.
+    binds = ["left:abort", "alt-left:abort"]
     if pos:
         # "start" (not "load") so a reload from a toggle keeps the cursor row.
         binds.append(f"start:pos({pos})")
@@ -736,62 +755,91 @@ def dirs_toggle_binding(order_file: str) -> str:
 # =============================================================================
 
 
-def cmd_pick_dirs() -> int:
-    entries = ordered_dirs()
-    if not entries:
-        print("wj: no folders yet — play something in mpv or pin one with 'wj pin <dir>'")
-        return 0
-    # Keep the session's row order stable across reloads so toggling a flag
-    # does not move the cursor; the new grouping applies next time wj opens.
-    fd, order_file = tempfile.mkstemp(prefix="wj-dirs-", suffix=".json")
-    try:
-        with os.fdopen(fd, "w") as handle:
-            json.dump([entry["path"] for entry in entries], handle)
-        header = "Quick watch · alt-p: pin · alt-f: favorite · enter: open · esc: cancel"
-        key = run_fzf(
-            dirs_lines(entries),
-            header,
-            pos=dirs_default_index(entries),
-            bind_extra=dirs_toggle_binding(order_file),
-        )
-    finally:
+def pick_dir_loop(root_arg: str) -> int | None:
+    """Folder episode list; loops after mpv exits. None means back."""
+    root = root_arg
+    while True:
+        root = canonical_dir(root)
+        touch_dir_path(root, increment=0)
+        entries, root = list_dir_entries(root)
+        if not entries:
+            print(f"wj: no videos or history in {shorten(root)}", file=sys.stderr)
+            return 1
+        header = f"{shorten(root)} · enter: play · ←/esc: back"
+        key = run_fzf(dir_lines(entries), header, pos=default_index(entries))
+        if key is None:
+            return None
+        entry = next((e for e in entries if e["key"] == key), None)
+        if entry is None:
+            return 1
+        if run_mpv(entry) is None:
+            return 1
+        # mpv closed: loop re-reads progress and moves the cursor to the
+        # in-progress item or the next unwatched episode.
+
+
+def pick_dirs_loop(start_dir: str | None = None) -> int:
+    """Quick-watch folder picker loop; optionally open start_dir's list first."""
+    next_dir = start_dir
+    while True:
+        if next_dir is not None:
+            result = pick_dir_loop(next_dir)
+            next_dir = None
+            if result is not None:
+                return result
+            continue  # back from a folder list lands on quick watch
+        entries = ordered_dirs()
+        if not entries:
+            print("wj: no folders yet — play something in mpv or pin one with 'wj pin <dir>'")
+            return 0
+        # Keep the session's row order stable across reloads so toggling a
+        # flag does not move the cursor; the new grouping applies next time
+        # the picker opens.
+        fd, order_file = tempfile.mkstemp(prefix="wj-dirs-", suffix=".json")
         try:
-            os.unlink(order_file)
-        except OSError:
-            pass
-    if key is None:
-        return 0
-    if not os.path.isdir(key):
-        print(f"wj: missing directory: {key}", file=sys.stderr)
-        return 1
-    return cmd_pick_dir(key)
+            with os.fdopen(fd, "w") as handle:
+                json.dump([entry["path"] for entry in entries], handle)
+            header = (
+                "Quick watch · alt-p: pin · alt-f: favorite · enter: open "
+                "· ←/esc: quit"
+            )
+            key = run_fzf(
+                dirs_lines(entries),
+                header,
+                pos=dirs_default_index(entries),
+                bind_extra=dirs_toggle_binding(order_file),
+            )
+        finally:
+            try:
+                os.unlink(order_file)
+            except OSError:
+                pass
+        if key is None:
+            return 0
+        if not os.path.isdir(key):
+            print(f"wj: missing directory: {key}", file=sys.stderr)
+            return 1
+        next_dir = key
 
 
-def cmd_pick_global() -> int:
-    entries = recent_entries()
-    if not entries:
-        print("wj: nothing recorded yet — play something in mpv first")
-        return 0
-    key = run_fzf(global_lines(entries), "Recent files · enter: play · esc: cancel")
-    if key is None:
-        return 0
-    entry = next((e for e in entries if e["key"] == key), None)
-    return launch(entry) if entry else 1
-
-
-def cmd_pick_dir(dir_arg: str) -> int:
-    root = canonical_dir(dir_arg)
-    touch_dir_path(root, increment=0)
-    entries, root = list_dir_entries(root)
-    if not entries:
-        print(f"wj: no videos or history in {shorten(root)}", file=sys.stderr)
-        return 1
-    header = f"{shorten(root)} · enter: play · esc: cancel"
-    key = run_fzf(dir_lines(entries), header, pos=default_index(entries))
-    if key is None:
-        return 0
-    entry = next((e for e in entries if e["key"] == key), None)
-    return launch(entry) if entry else 1
+def pick_files_loop() -> int:
+    """Recent files/URLs picker; loops after mpv exits. Back quits."""
+    while True:
+        entries = recent_entries()
+        if not entries:
+            print("wj: nothing recorded yet — play something in mpv first")
+            return 0
+        key = run_fzf(
+            global_lines(entries),
+            "Recent files · enter: play · ←/esc: quit",
+        )
+        if key is None:
+            return 0
+        entry = next((e for e in entries if e["key"] == key), None)
+        if entry is None:
+            return 1
+        if run_mpv(entry) is None:
+            return 1
 
 
 def cmd_dirs_rows(args: list[str]) -> int:
@@ -960,7 +1008,8 @@ def cmd_last(args: list[str]) -> int:
         print(entry["key"])
         return 0
     if open_it:
-        return launch(entry)
+        status = run_mpv(entry)
+        return 1 if status is None else status
     plain, _ = status_pair(entry)
     print(entry["key"])
     print(f"{plain} · last played {rel_time(entry['last_played'])}")
@@ -1058,7 +1107,7 @@ def cmd_record(args: list[str]) -> int:
 
 def main(argv: list[str]) -> int:
     if not argv:
-        return cmd_pick_dirs()
+        return pick_dirs_loop()
     cmd = argv[0]
     if cmd in ("-h", "--help", "help"):
         print(HELP, end="")
@@ -1067,12 +1116,12 @@ def main(argv: list[str]) -> int:
         if len(argv) > 1:
             print("usage: wj", file=sys.stderr)
             return 2
-        return cmd_pick_dirs()
+        return pick_dirs_loop()
     if cmd == "files":
         if len(argv) > 1:
             print("usage: wj files", file=sys.stderr)
             return 2
-        return cmd_pick_global()
+        return pick_files_loop()
     if cmd == "pin":
         return cmd_dir_flag(argv[1:], "pin", "pinned", 1)
     if cmd == "unpin":
@@ -1104,7 +1153,7 @@ def main(argv: list[str]) -> int:
         if len(argv) > 1:
             print("usage: wj [dir]", file=sys.stderr)
             return 2
-        return cmd_pick_dir(cmd)
+        return pick_dirs_loop(cmd)
     print(f"wj: not a directory or known command: {cmd}\nTry 'wj --help'.", file=sys.stderr)
     return 2
 
