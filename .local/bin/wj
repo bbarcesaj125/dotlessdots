@@ -16,12 +16,15 @@ Set WJ_DB / WJ_BACKUP to override either path (used by the test suite).
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
+import shlex
 import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from urllib.parse import urlparse
@@ -33,6 +36,7 @@ from urllib.parse import urlparse
 DEFAULT_DB = Path.home() / "Projects" / "machine-priv" / "watch-journal" / "journal.db"
 DEFAULT_BACKUP = Path.home() / "Drive" / "Backups" / "watch-journal" / "journal.db"
 DEFAULT_WATCH_LATER = Path.home() / ".config" / "mpv" / "watch_later"
+RECENT_DIR_LIMIT = 20
 
 VIDEO_EXTS = {
     ".3gp", ".asf", ".avi", ".divx", ".flv", ".m2ts", ".m4v", ".mkv", ".mov",
@@ -47,6 +51,7 @@ DIM = "\x1b[2m"
 GREEN = "\x1b[32m"
 YELLOW = "\x1b[33m"
 RED = "\x1b[31m"
+CYAN = "\x1b[36m"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS entries (
@@ -64,19 +69,33 @@ CREATE TABLE IF NOT EXISTS entries (
 );
 CREATE INDEX IF NOT EXISTS entries_dir ON entries(dir);
 CREATE INDEX IF NOT EXISTS entries_last_played ON entries(last_played);
+CREATE TABLE IF NOT EXISTS dirs (
+    path        TEXT PRIMARY KEY,
+    last_opened INTEGER NOT NULL DEFAULT 0,
+    open_count  INTEGER NOT NULL DEFAULT 0,
+    pinned      INTEGER NOT NULL DEFAULT 0,
+    favorite    INTEGER NOT NULL DEFAULT 0,
+    added_at    INTEGER NOT NULL
+);
 """
 
 HELP = """\
 wj - watch journal for mpv
 
 usage:
-  wj                      pick from recent watches, Enter plays in mpv
+  wj                      quick watch: pick a folder (pinned, favorites,
+                          recent); Enter opens its episode list
+  wj files                pick from recent files and URLs, Enter plays in mpv
   wj <dir>                folder view in episode order, cursor on the next
                           unwatched file; Enter plays in mpv
   wj last <dir>           show the last file played in <dir>
   wj last <dir> -o        play that file
   wj last <dir> -p        print only its path
   wj ls [dir]             plain listing, no picker (marks the picker default)
+  wj pin <dir>            pin a folder to the top of quick watch
+  wj unpin <dir>          remove the pin
+  wj fav <dir>            mark a folder as a favorite
+  wj unfav <dir>          remove the favorite mark
   wj done <path|url>      mark as finished
   wj undo <path|url>      mark as not finished
   wj rm <path|url>        remove an entry
@@ -86,10 +105,14 @@ usage:
                           (close mpv first; default source is the backup)
   wj -h, --help           this help
 
+quick watch keys: alt-p toggles pin, alt-f toggles favorite, enter opens the
+folder's episode list, esc cancels.
+
 mpv records automatically through ~/.config/mpv/scripts/watch-journal.lua.
-A snapshot is also written when an mpv session ends and after done/undo/rm.
-The live database lives in ~/Projects/machine-priv/watch-journal/journal.db;
-set WJ_DB / WJ_BACKUP to override the live or backup path.
+A snapshot is also written when an mpv session ends and after changes made
+through wj. The live database lives in
+~/Projects/machine-priv/watch-journal/journal.db; set WJ_DB / WJ_BACKUP to
+override the live or backup path.
 """
 
 # =============================================================================
@@ -113,12 +136,46 @@ def connect() -> sqlite3.Connection:
     con = sqlite3.connect(path, timeout=5.0)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA busy_timeout = 5000")
+    had_dirs = (
+        con.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='dirs'"
+        ).fetchone()
+        is not None
+    )
     con.executescript(SCHEMA)
+    if not had_dirs:
+        # Upgrade an existing journal: seed the folder list from play history.
+        with con:
+            con.execute(
+                "INSERT OR IGNORE INTO dirs (path, last_opened, open_count, added_at) "
+                "SELECT dir, MAX(last_played), SUM(play_count), MIN(first_seen) "
+                "FROM entries WHERE kind='file' AND dir IS NOT NULL AND dir<>'' "
+                "GROUP BY dir"
+            )
     return con
 
 
 def canonical_dir(path: str) -> str:
     return os.path.realpath(os.path.abspath(os.path.expanduser(path)))
+
+
+def touch_dir(con: sqlite3.Connection, directory: str | None, now: int, increment: int) -> None:
+    """Upsert a folder row; increment counts a real open, 0 only refreshes time."""
+    if not directory:
+        return
+    con.execute(
+        "INSERT INTO dirs (path, last_opened, open_count, added_at) "
+        "VALUES (?, ?, ?, ?) "
+        "ON CONFLICT(path) DO UPDATE SET last_opened=excluded.last_opened, "
+        "open_count=open_count+?",
+        (directory, now, increment, now, increment),
+    )
+
+
+def touch_dir_path(directory: str, increment: int = 0) -> None:
+    con = connect()
+    with con:
+        touch_dir(con, directory, int(time.time()), increment)
 
 
 def resolve_key(raw: str) -> tuple[str, str]:
@@ -262,6 +319,7 @@ def record_open(raw: str, duration: float, title: str) -> None:
                 "completed=0, last_played=?, play_count=play_count+1 WHERE key=?",
                 (name, title, title, dur, dur, position, now, key),
             )
+        touch_dir(con, directory, now, 1)
     if hint:
         print(hint)
 
@@ -273,11 +331,11 @@ def record_position(raw: str, position: float, duration: float) -> None:
     dur = max(0.0, duration)
     if dur > 0:
         pos = min(pos, dur)
+    directory = os.path.dirname(key) if kind == "file" else None
     con = connect()
     with con:
         row = con.execute("SELECT key FROM entries WHERE key=?", (key,)).fetchone()
         if row is None:
-            directory = os.path.dirname(key) if kind == "file" else None
             con.execute(
                 "INSERT INTO entries (key, kind, dir, name, title, duration, "
                 "position, completed, first_seen, last_played, play_count) "
@@ -291,17 +349,18 @@ def record_position(raw: str, position: float, duration: float) -> None:
                 "completed=0, last_played=? WHERE key=?",
                 (pos, dur, dur, now, key),
             )
+        touch_dir(con, directory, now, 0)
 
 
 def record_done(raw: str, duration: float) -> None:
     key, kind = resolve_key(raw)
     now = int(time.time())
     dur = max(0.0, duration)
+    directory = os.path.dirname(key) if kind == "file" else None
     con = connect()
     with con:
         row = con.execute("SELECT key FROM entries WHERE key=?", (key,)).fetchone()
         if row is None:
-            directory = os.path.dirname(key) if kind == "file" else None
             con.execute(
                 "INSERT INTO entries (key, kind, dir, name, title, duration, "
                 "position, completed, first_seen, last_played, play_count) "
@@ -315,6 +374,7 @@ def record_done(raw: str, duration: float) -> None:
                 "last_played=? WHERE key=?",
                 (dur, dur, now, key),
             )
+        touch_dir(con, directory, now, 0)
     if kind == "file":
         # keep-open makes mpv save watch_later at the end position instead of
         # deleting it on EOF; without this a finished file would reopen at its
@@ -507,13 +567,24 @@ def launch(entry: dict) -> int:
         return 1
 
 
-def run_fzf(lines: list[tuple[str, str]], header: str, pos: int | None = None) -> str | None:
+def run_fzf(
+    lines: list[tuple[str, str]],
+    header: str,
+    pos: int | None = None,
+    bind_extra: str | None = None,
+) -> str | None:
     args = [
         "fzf", "--ansi", "--no-sort", "--delimiter=\t", "--with-nth=1",
         "--height=~50%", "--prompt=watch > ", "--header=" + header,
     ]
+    binds = []
     if pos:
-        args.append(f"--bind=load:pos({pos})")
+        # "start" (not "load") so a reload from a toggle keeps the cursor row.
+        binds.append(f"start:pos({pos})")
+    if bind_extra:
+        binds.append(bind_extra)
+    if binds:
+        args.append("--bind=" + ",".join(binds))
     payload = "".join(f"{display}\t{key}\n" for display, key in lines)
     try:
         proc = subprocess.run(
@@ -581,9 +652,119 @@ def recent_entries() -> list[dict]:
     return entries
 
 
+def all_dirs() -> list[dict]:
+    con = connect()
+    dirs = [dict(r) for r in con.execute("SELECT * FROM dirs")]
+    latest: dict[str, dict] = {}
+    for row in con.execute(
+        "SELECT * FROM entries WHERE kind='file' AND dir IS NOT NULL "
+        "ORDER BY last_played DESC"
+    ):
+        latest.setdefault(row["dir"], dict(row))
+    for item in dirs:
+        item["latest"] = latest.get(item["path"])
+        item["missing"] = not os.path.isdir(item["path"])
+    return dirs
+
+
+def order_dirs(dirs: list[dict]) -> list[dict]:
+    """Quick-watch rows: pinned, then favorites, then the 20 most recent."""
+
+    def recency(item: dict) -> tuple[int, str]:
+        return (-int(item["last_opened"] or 0), item["path"])
+
+    pinned = sorted((d for d in dirs if d["pinned"]), key=recency)
+    favorites = sorted(
+        (d for d in dirs if d["favorite"] and not d["pinned"]), key=recency
+    )
+    recent = sorted(
+        (d for d in dirs if not d["pinned"] and not d["favorite"]), key=recency
+    )[:RECENT_DIR_LIMIT]
+    return pinned + favorites + recent
+
+
+def ordered_dirs() -> list[dict]:
+    return order_dirs(all_dirs())
+
+
+def dirs_lines(entries: list[dict]) -> list[tuple[str, str]]:
+    statuses = []
+    for item in entries:
+        if item["missing"]:
+            plain, coloured = "! missing", f"{RED}! missing{RESET}"
+        elif item.get("latest"):
+            plain, coloured = status_pair(item["latest"])
+        else:
+            plain, coloured = "· no plays", f"{DIM}· no plays{RESET}"
+        statuses.append((plain, coloured, item))
+    width = max(len(plain) for plain, _, _ in statuses)
+    lines = []
+    for plain, coloured, item in statuses:
+        pin = f"{CYAN}📌{RESET}" if item["pinned"] else "  "
+        star = f"{YELLOW}★{RESET}" if item["favorite"] else " "
+        when = rel_time(item["last_opened"]) if item["last_opened"] else "never"
+        display = (
+            f"{pin}{star}  {compact_dir(item['path'])}  "
+            f"{pad_status(plain, coloured, width)}  {DIM}{when}{RESET}"
+        )
+        lines.append((display, item["path"]))
+    return lines
+
+
+def dirs_default_index(entries: list[dict]) -> int:
+    """Cursor on the most recently opened folder; else the first row."""
+    if not entries:
+        return 1
+    best = max(
+        range(len(entries)),
+        key=lambda i: (int(entries[i]["last_opened"] or 0), -i),
+    )
+    return best + 1 if entries[best]["last_opened"] else 1
+
+
+def dirs_toggle_binding(order_file: str) -> str:
+    self_cmd = shlex.quote(str(Path(__file__).resolve()))
+    reload_cmd = f"{self_cmd} _dirs-rows --order {shlex.quote(order_file)}"
+    return (
+        f"alt-p:execute-silent({self_cmd} _toggle pin {{2}})+reload({reload_cmd}),"
+        f"alt-f:execute-silent({self_cmd} _toggle favorite {{2}})+reload({reload_cmd})"
+    )
+
+
 # =============================================================================
 # Commands
 # =============================================================================
+
+
+def cmd_pick_dirs() -> int:
+    entries = ordered_dirs()
+    if not entries:
+        print("wj: no folders yet — play something in mpv or pin one with 'wj pin <dir>'")
+        return 0
+    # Keep the session's row order stable across reloads so toggling a flag
+    # does not move the cursor; the new grouping applies next time wj opens.
+    fd, order_file = tempfile.mkstemp(prefix="wj-dirs-", suffix=".json")
+    try:
+        with os.fdopen(fd, "w") as handle:
+            json.dump([entry["path"] for entry in entries], handle)
+        header = "Quick watch · alt-p: pin · alt-f: favorite · enter: open · esc: cancel"
+        key = run_fzf(
+            dirs_lines(entries),
+            header,
+            pos=dirs_default_index(entries),
+            bind_extra=dirs_toggle_binding(order_file),
+        )
+    finally:
+        try:
+            os.unlink(order_file)
+        except OSError:
+            pass
+    if key is None:
+        return 0
+    if not os.path.isdir(key):
+        print(f"wj: missing directory: {key}", file=sys.stderr)
+        return 1
+    return cmd_pick_dir(key)
 
 
 def cmd_pick_global() -> int:
@@ -591,7 +772,7 @@ def cmd_pick_global() -> int:
     if not entries:
         print("wj: nothing recorded yet — play something in mpv first")
         return 0
-    key = run_fzf(global_lines(entries), "Recent watches · enter: play · esc: cancel")
+    key = run_fzf(global_lines(entries), "Recent files · enter: play · esc: cancel")
     if key is None:
         return 0
     entry = next((e for e in entries if e["key"] == key), None)
@@ -599,7 +780,9 @@ def cmd_pick_global() -> int:
 
 
 def cmd_pick_dir(dir_arg: str) -> int:
-    entries, root = list_dir_entries(dir_arg)
+    root = canonical_dir(dir_arg)
+    touch_dir_path(root, increment=0)
+    entries, root = list_dir_entries(root)
     if not entries:
         print(f"wj: no videos or history in {shorten(root)}", file=sys.stderr)
         return 1
@@ -609,6 +792,98 @@ def cmd_pick_dir(dir_arg: str) -> int:
         return 0
     entry = next((e for e in entries if e["key"] == key), None)
     return launch(entry) if entry else 1
+
+
+def cmd_dirs_rows(args: list[str]) -> int:
+    order_file = None
+    if args:
+        if len(args) == 2 and args[0] == "--order":
+            order_file = args[1]
+        else:
+            return 2
+    dirs = all_dirs()
+    if order_file:
+        try:
+            keys = json.loads(Path(order_file).read_text())
+        except (OSError, ValueError):
+            keys = None
+        if keys is not None:
+            by_key = {item["path"]: item for item in dirs}
+            dirs = [by_key[key] for key in keys if key in by_key]
+        else:
+            dirs = order_dirs(dirs)
+    else:
+        dirs = order_dirs(dirs)
+    for display, key in dirs_lines(dirs):
+        print(f"{display}\t{key}")
+    return 0
+
+
+def cmd_toggle(args: list[str]) -> int:
+    """Hidden picker backend: _toggle pin|favorite <dir> (flips the flag)."""
+    if len(args) != 2 or args[0] not in ("pin", "favorite"):
+        return 2
+    field = "pinned" if args[0] == "pin" else "favorite"
+    path = canonical_dir(args[1])
+    now = int(time.time())
+    con = connect()
+    with con:
+        row = con.execute(f"SELECT {field} FROM dirs WHERE path=?", (path,)).fetchone()
+        if row is None:
+            if not os.path.isdir(path):
+                return 1
+            con.execute(
+                "INSERT INTO dirs (path, last_opened, open_count, pinned, favorite, added_at) "
+                "VALUES (?, 0, 0, ?, ?, ?)",
+                (
+                    path,
+                    1 if field == "pinned" else 0,
+                    1 if field == "favorite" else 0,
+                    now,
+                ),
+            )
+        else:
+            con.execute(
+                f"UPDATE dirs SET {field}=? WHERE path=?",
+                (0 if row[field] else 1, path),
+            )
+    auto_backup()
+    return 0
+
+
+def cmd_dir_flag(args: list[str], cmdname: str, field: str, value: int) -> int:
+    if len(args) != 1:
+        print(f"usage: wj {cmdname} <dir>", file=sys.stderr)
+        return 2
+    expanded = os.path.abspath(os.path.expanduser(args[0]))
+    if value == 1 and not os.path.isdir(expanded):
+        print(f"wj: not a directory: {args[0]}", file=sys.stderr)
+        return 1
+    path = canonical_dir(expanded)
+    now = int(time.time())
+    con = connect()
+    row = con.execute("SELECT path FROM dirs WHERE path=?", (path,)).fetchone()
+    if row is None:
+        if value == 0:
+            print(f"wj: not in folder list: {path}", file=sys.stderr)
+            return 1
+        with con:
+            con.execute(
+                "INSERT INTO dirs (path, last_opened, open_count, pinned, favorite, added_at) "
+                "VALUES (?, 0, 0, ?, ?, ?)",
+                (
+                    path,
+                    1 if field == "pinned" else 0,
+                    1 if field == "favorite" else 0,
+                    now,
+                ),
+            )
+    else:
+        with con:
+            con.execute(f"UPDATE dirs SET {field}=? WHERE path=?", (value, path))
+    auto_backup()
+    print(f"{cmdname}: {path}")
+    return 0
 
 
 def cmd_ls(args: list[str]) -> int:
@@ -783,16 +1058,29 @@ def cmd_record(args: list[str]) -> int:
 
 def main(argv: list[str]) -> int:
     if not argv:
-        return cmd_pick_global()
+        return cmd_pick_dirs()
     cmd = argv[0]
     if cmd in ("-h", "--help", "help"):
         print(HELP, end="")
         return 0
-    if cmd == "pick":
-        if len(argv) > 2:
-            print("usage: wj pick [dir]", file=sys.stderr)
+    if cmd in ("dirs", "d"):
+        if len(argv) > 1:
+            print("usage: wj", file=sys.stderr)
             return 2
-        return cmd_pick_dir(argv[1]) if len(argv) == 2 else cmd_pick_global()
+        return cmd_pick_dirs()
+    if cmd == "files":
+        if len(argv) > 1:
+            print("usage: wj files", file=sys.stderr)
+            return 2
+        return cmd_pick_global()
+    if cmd == "pin":
+        return cmd_dir_flag(argv[1:], "pin", "pinned", 1)
+    if cmd == "unpin":
+        return cmd_dir_flag(argv[1:], "unpin", "pinned", 0)
+    if cmd == "fav":
+        return cmd_dir_flag(argv[1:], "fav", "favorite", 1)
+    if cmd == "unfav":
+        return cmd_dir_flag(argv[1:], "unfav", "favorite", 0)
     if cmd == "ls":
         return cmd_ls(argv[1:])
     if cmd == "last":
@@ -805,6 +1093,10 @@ def main(argv: list[str]) -> int:
         return cmd_restore(argv[1:])
     if cmd == "_record":
         return cmd_record(argv[1:])
+    if cmd == "_toggle":
+        return cmd_toggle(argv[1:])
+    if cmd == "_dirs-rows":
+        return cmd_dirs_rows(argv[1:])
     if cmd.startswith("-"):
         print(f"wj: unknown option: {cmd}\nTry 'wj --help'.", file=sys.stderr)
         return 2
