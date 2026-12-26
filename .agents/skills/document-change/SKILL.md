@@ -13,8 +13,11 @@ description: Use after landing a non-trivial script, configuration, or
 - Private repo: `~/Projects/machine-priv` (plain Git, remote on GitHub).
   It hosts sensitive and system-level documentation for the whole
   machine, across all setups that live here.
-  - `CHANGELOG.md` — system changelog for what Git does not track
-    (`/etc` files, sudoers, service states, cross-repo wiring).
+  - `CHANGELOG.md` — system changelog for durable state that public Git
+    does not capture: `/etc` files, sudoers, service states, installed or
+    untracked artifacts, private data (databases, schemas, backups, Drive
+    wiring), and cross-repo interfaces. It is **not** a changelog for
+    dotlessdots feature or UI work.
   - `docs/machine-state.md` — current state of everything outside Git.
   - `docs/public-scrub.md` — the word list that public text is
     scrubbed against. Never quote it in public files.
@@ -22,16 +25,35 @@ description: Use after landing a non-trivial script, configuration, or
   frontend). `README.md` holds the script index. Git history is the
   changelog for tracked files; no separate changelog is kept there.
 
+## What belongs where
+
+Apply one test first: **if dotlessdots were deleted, would this change
+still matter in the private repo or on the system?**
+
+- **No** -> it is a dotlessdots change. Commit it there and stop. Do not
+  add a private changelog entry, even if you also edited the private
+  README to describe it. The public README script index changes only
+  when a script was added, renamed, or changed purpose.
+- **Yes** -> add one private changelog entry describing only the private
+  or system delta. Never duplicate public feature details there.
+
+Examples:
+
+| Change | Private changelog |
+| --- | --- |
+| Public script, TUI, theme, search, or config change under dotlessdots | No — dotlessdots history only |
+| Private README/docs wording updated to mirror a public change | No — the docs commit is its own history |
+| `/etc` file, sudoers rule, systemd unit state, installed or untracked binary, build/install step | Yes (+ `machine-state.md` if durable) |
+| Private data, DB schema/migration, backup path, Drive snapshot wiring | Yes (+ `machine-state.md` if durable) |
+| Shared interface between repos (DB path, file format, hook contract) | Yes — describe the interface, reference the public commit in Notes |
+| Both repos changed for one feature | One entry for the private delta only; commit the repos separately |
+
+Never commit a private-repo file to dotlessdots or vice versa.
+
 ## Workflow
 
-1. Classify the change:
-   - Machine or system state (`/etc`, sudoers, services, installed
-     files, unit states) or private-repo files -> private changelog.
-   - dotlessdots scripts or configs -> public script index if a script
-     was added, renamed, or changed purpose; otherwise nothing (git
-     history covers it).
-   - Both -> both repos, committed separately in each. Never commit a
-     private-repo file to dotlessdots or vice versa.
+1. Classify the change with the test above. Decide whether dotlessdots
+   also needs a README script-index update.
 2. Verify facts before writing: run the relevant commands (file
    existence and modes, `systemctl is-enabled/is-active`,
    `sudo -l`). Never document from memory.
@@ -51,12 +73,13 @@ description: Use after landing a non-trivial script, configuration, or
 
    Prepend under the header; never rewrite old entries.
 5. If durable machine state changed (a new `/etc` file, a service
-   enablement), update `docs/machine-state.md` in the same private
-   commit, including the new Verify command and a fresh
-   "Last verified" date.
+   enablement, an installed/untracked binary that must exist), update
+   `docs/machine-state.md` in the same private commit, including the new
+   Verify command and a fresh "Last verified" date.
 6. Commit:
-   - machine-priv: plain `git add` / `git commit`. A code change and its
-     changelog entry go in one commit; docs-only changes get their own.
+   - machine-priv: plain `git add` / `git commit`. A state change and its
+     changelog entry go in one commit; docs-only changes get their own
+     commit and do not need a changelog entry.
    - dotlessdots: follow the `commit` skill (staging, message format,
      trailer). A README index update rides along with the script
      change commit; never push without explicit approval.
