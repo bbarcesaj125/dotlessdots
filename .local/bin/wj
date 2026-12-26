@@ -1,0 +1,697 @@
+#!/usr/bin/env python3
+"""wj - watch journal for mpv.
+
+Every file or URL played with mpv is recorded by the watch-journal Lua
+script. wj reads that journal, shows series folders as episode checklists,
+and hands the chosen item to mpv (which still owns per-file resume).
+
+The journal database lives in the private repository because watch history
+is private: ~/Projects/machine-priv/watch-journal/journal.db
+Set WJ_DB to override it (used by the test suite).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import time
+from pathlib import Path
+from urllib.parse import urlparse
+
+# =============================================================================
+# Paths and constants
+# =============================================================================
+
+DEFAULT_DB = Path.home() / "Projects" / "machine-priv" / "watch-journal" / "journal.db"
+DEFAULT_WATCH_LATER = Path.home() / ".config" / "mpv" / "watch_later"
+
+VIDEO_EXTS = {
+    ".3gp", ".asf", ".avi", ".divx", ".flv", ".m2ts", ".m4v", ".mkv", ".mov",
+    ".mp4", ".mpeg", ".mpg", ".mts", ".ogm", ".ogv", ".rm", ".rmvb", ".ts",
+    ".vob", ".webm", ".wmv",
+}
+
+URL_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*://")
+
+RESET = "\x1b[0m"
+DIM = "\x1b[2m"
+GREEN = "\x1b[32m"
+YELLOW = "\x1b[33m"
+RED = "\x1b[31m"
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS entries (
+    key         TEXT PRIMARY KEY,
+    kind        TEXT NOT NULL CHECK (kind IN ('file', 'url')),
+    dir         TEXT,
+    name        TEXT NOT NULL,
+    title       TEXT NOT NULL DEFAULT '',
+    duration    REAL NOT NULL DEFAULT 0,
+    position    REAL NOT NULL DEFAULT 0,
+    completed   INTEGER NOT NULL DEFAULT 0,
+    first_seen  INTEGER NOT NULL,
+    last_played INTEGER NOT NULL,
+    play_count  INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS entries_dir ON entries(dir);
+CREATE INDEX IF NOT EXISTS entries_last_played ON entries(last_played);
+"""
+
+HELP = """\
+wj - watch journal for mpv
+
+usage:
+  wj                      pick from recent watches, Enter plays in mpv
+  wj <dir>                folder view in episode order, cursor on the next
+                          unwatched file; Enter plays in mpv
+  wj last <dir>           show the last file played in <dir>
+  wj last <dir> -o        play that file
+  wj last <dir> -p        print only its path
+  wj ls [dir]             plain listing, no picker (marks the picker default)
+  wj done <path|url>      mark as finished
+  wj undo <path|url>      mark as not finished
+  wj rm <path|url>        remove an entry
+  wj -h, --help           this help
+
+mpv records automatically through ~/.config/mpv/scripts/watch-journal.lua.
+The database lives in ~/Projects/machine-priv/watch-journal/journal.db;
+set WJ_DB to point at a different file.
+"""
+
+# =============================================================================
+# Database
+# =============================================================================
+
+
+def db_file() -> Path:
+    override = os.environ.get("WJ_DB")
+    return Path(override).expanduser() if override else DEFAULT_DB
+
+
+def connect() -> sqlite3.Connection:
+    path = db_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(path, timeout=5.0)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA busy_timeout = 5000")
+    con.executescript(SCHEMA)
+    return con
+
+
+def canonical_dir(path: str) -> str:
+    return os.path.realpath(os.path.abspath(os.path.expanduser(path)))
+
+
+def resolve_key(raw: str) -> tuple[str, str]:
+    """Map an mpv path/URL to the primary key stored in the journal."""
+    if raw.startswith(("ytdl://", "magnet:")) or URL_RE.match(raw):
+        return raw, "url"
+    return os.path.realpath(os.path.abspath(os.path.expanduser(raw))), "file"
+
+
+def sanitize(text: str) -> str:
+    """Strip control characters so names cannot inject terminal escapes."""
+    return "".join(ch if ch.isprintable() else " " for ch in text)
+
+
+def entry_name(key: str, kind: str, title: str = "") -> str:
+    if kind == "file":
+        return os.path.basename(key)
+    return sanitize(title.strip()) or sanitize(key)
+
+
+def folder_hint(entry: dict) -> str:
+    plain, _ = status_pair(entry)
+    return f"Last in this folder: {sanitize(entry['name'])} · {plain} · {rel_time(entry['last_played'])}"
+
+
+# =============================================================================
+# Recorder backend (called by the mpv Lua script)
+# =============================================================================
+
+
+def record_open(raw: str, duration: float, title: str) -> None:
+    key, kind = resolve_key(raw)
+    now = int(time.time())
+    dur = max(0.0, duration)
+    title = title.strip()
+    name = entry_name(key, kind, title)
+    directory = os.path.dirname(key) if kind == "file" else None
+    con = connect()
+    hint = ""
+    with con:
+        if kind == "file":
+            # Compare against history before this open moves the file to the top.
+            top = con.execute(
+                "SELECT * FROM entries WHERE kind='file' AND dir=? "
+                "ORDER BY last_played DESC LIMIT 1",
+                (directory,),
+            ).fetchone()
+            if top is not None and top["key"] != key:
+                hint = folder_hint(dict(top))
+        row = con.execute(
+            "SELECT completed, position FROM entries WHERE key=?", (key,)
+        ).fetchone()
+        if row is None:
+            con.execute(
+                "INSERT INTO entries (key, kind, dir, name, title, duration, "
+                "position, completed, first_seen, last_played, play_count) "
+                "VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, ?, 1)",
+                (key, kind, directory, name, title, dur, now, now),
+            )
+        else:
+            # Rewatching something finished starts over; an in-progress entry
+            # keeps its position until the next position update arrives.
+            position = 0.0 if row["completed"] else row["position"]
+            con.execute(
+                "UPDATE entries SET name=?, title=CASE WHEN ?<>'' THEN ? ELSE title END, "
+                "duration=CASE WHEN ?>0 THEN ? ELSE duration END, position=?, "
+                "completed=0, last_played=?, play_count=play_count+1 WHERE key=?",
+                (name, title, title, dur, dur, position, now, key),
+            )
+    if hint:
+        print(hint)
+
+
+def record_position(raw: str, position: float, duration: float) -> None:
+    key, kind = resolve_key(raw)
+    now = int(time.time())
+    pos = max(0.0, position)
+    dur = max(0.0, duration)
+    if dur > 0:
+        pos = min(pos, dur)
+    con = connect()
+    with con:
+        row = con.execute("SELECT key FROM entries WHERE key=?", (key,)).fetchone()
+        if row is None:
+            directory = os.path.dirname(key) if kind == "file" else None
+            con.execute(
+                "INSERT INTO entries (key, kind, dir, name, title, duration, "
+                "position, completed, first_seen, last_played, play_count) "
+                "VALUES (?, ?, ?, ?, '', ?, ?, 0, ?, ?, 0)",
+                (key, kind, directory, entry_name(key, kind), dur, pos, now, now),
+            )
+        else:
+            con.execute(
+                "UPDATE entries SET position=?, "
+                "duration=CASE WHEN ?>0 THEN ? ELSE duration END, "
+                "completed=0, last_played=? WHERE key=?",
+                (pos, dur, dur, now, key),
+            )
+
+
+def record_done(raw: str, duration: float) -> None:
+    key, kind = resolve_key(raw)
+    now = int(time.time())
+    dur = max(0.0, duration)
+    con = connect()
+    with con:
+        row = con.execute("SELECT key FROM entries WHERE key=?", (key,)).fetchone()
+        if row is None:
+            directory = os.path.dirname(key) if kind == "file" else None
+            con.execute(
+                "INSERT INTO entries (key, kind, dir, name, title, duration, "
+                "position, completed, first_seen, last_played, play_count) "
+                "VALUES (?, ?, ?, ?, '', ?, 0, 1, ?, ?, 0)",
+                (key, kind, directory, entry_name(key, kind), dur, now, now),
+            )
+        else:
+            con.execute(
+                "UPDATE entries SET position=0, completed=1, "
+                "duration=CASE WHEN ?>0 THEN ? ELSE duration END, "
+                "last_played=? WHERE key=?",
+                (dur, dur, now, key),
+            )
+    if kind == "file":
+        # keep-open makes mpv save watch_later at the end position instead of
+        # deleting it on EOF; without this a finished file would reopen at its
+        # last frame and stop there. The journal now owns "finished".
+        try:
+            watch_later_file(key).unlink()
+        except OSError:
+            pass
+
+
+# =============================================================================
+# Formatting
+# =============================================================================
+
+
+def fmt_time(seconds: float) -> str:
+    total = max(0, int(round(seconds)))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}:{minutes:02d}:{secs:02d}"
+    return f"{minutes}:{secs:02d}"
+
+
+def rel_time(timestamp: int) -> str:
+    if not timestamp:
+        return "never"
+    diff = max(0, int(time.time()) - int(timestamp))
+    if diff < 60:
+        return "just now"
+    if diff < 3600:
+        return f"{diff // 60}m ago"
+    if diff < 86400:
+        return f"{diff // 3600}h ago"
+    if diff < 7 * 86400:
+        return f"{diff // 86400}d ago"
+    if diff < 30 * 86400:
+        return f"{diff // (7 * 86400)}w ago"
+    return time.strftime("%Y-%m-%d", time.localtime(timestamp))
+
+
+def shorten(path: str) -> str:
+    home = str(Path.home())
+    if path == home:
+        return "~"
+    if path.startswith(home + os.sep):
+        return "~" + path[len(home):]
+    return path
+
+
+def compact_dir(path: str) -> str:
+    short = shorten(path)
+    parts = short.split(os.sep)
+    if len(parts) > 4:
+        return parts[0] + os.sep + "…" + os.sep + os.sep.join(parts[-2:])
+    return short
+
+
+def status_pair(entry: dict) -> tuple[str, str]:
+    """Return (plain, coloured) status text for an entry."""
+    if entry.get("missing"):
+        return "! missing", f"{RED}! missing{RESET}"
+    if entry.get("completed"):
+        return "✓ finished", f"{GREEN}✓ finished{RESET}"
+    position = float(entry.get("position") or 0)
+    duration = float(entry.get("duration") or 0)
+    if position > 0:
+        if duration > 0:
+            percent = max(0, min(99, int(position * 100 / duration)))
+            detail = f" · {fmt_time(duration - position)} left"
+            plain = f"▶ {percent}%{detail}"
+            return plain, f"{YELLOW}▶ {percent}%{detail}{RESET}"
+        plain = f"▶ {fmt_time(position)}"
+        return plain, f"{YELLOW}{plain}{RESET}"
+    return "· not started", f"{DIM}· not started{RESET}"
+
+
+def natural_key(name: str) -> list[tuple[int, object]]:
+    parts = re.split(r"(\d+)", name)
+    return [(0, int(p)) if p.isdigit() else (1, p.lower()) for p in parts]
+
+
+def pad_status(plain: str, coloured: str, width: int) -> str:
+    return coloured + " " * max(0, width - len(plain))
+
+
+# =============================================================================
+# Folder and picker views
+# =============================================================================
+
+
+def list_dir_entries(dir_arg: str) -> tuple[list[dict], str]:
+    """Journal entries for a folder merged with video files on disk."""
+    root = canonical_dir(dir_arg)
+    con = connect()
+    rows = [
+        dict(r)
+        for r in con.execute(
+            "SELECT * FROM entries WHERE kind='file' AND dir=?", (root,)
+        )
+    ]
+    by_key = {r["key"]: r for r in rows}
+    try:
+        with os.scandir(root) as scan:
+            for item in scan:
+                try:
+                    if not item.is_file():
+                        continue
+                except OSError:
+                    continue
+                if os.path.splitext(item.name)[1].lower() not in VIDEO_EXTS:
+                    continue
+                key = os.path.realpath(item.path)
+                if key in by_key:
+                    continue
+                by_key[key] = {
+                    "key": key, "kind": "file", "dir": root, "name": item.name,
+                    "title": "", "duration": 0.0, "position": 0.0,
+                    "completed": 0, "first_seen": 0, "last_played": 0,
+                    "play_count": 0,
+                }
+    except FileNotFoundError:
+        pass
+    entries = list(by_key.values())
+    for entry in entries:
+        entry["missing"] = not os.path.exists(entry["key"])
+    entries.sort(key=lambda e: natural_key(e["name"]))
+    return entries, root
+
+
+def default_index(entries: list[dict]) -> int:
+    """1-based cursor for a folder: resume in-progress, else next unwatched."""
+    played = [(i, e) for i, e in enumerate(entries) if e.get("last_played")]
+    if not played:
+        return 1
+    last_index, last = max(played, key=lambda pair: pair[1]["last_played"])
+    if not last.get("completed"):
+        return last_index + 1
+    for i in range(last_index + 1, len(entries)):
+        if not entries[i].get("completed"):
+            return i + 1
+    for i in range(0, last_index):
+        if not entries[i].get("completed"):
+            return i + 1
+    return last_index + 1
+
+
+def watch_later_file(path: str) -> Path:
+    """mpv's watch_later config file for an absolute path (MD5 of the path)."""
+    directory = Path(
+        os.environ.get("WJ_WATCH_LATER_DIR") or DEFAULT_WATCH_LATER
+    ).expanduser()
+    digest = hashlib.md5(os.fsencode(path)).hexdigest().upper()
+    return directory / digest
+
+
+def watch_later_backed(path: str) -> bool:
+    """True when mpv already has a non-empty watch_later entry for path."""
+    try:
+        text = watch_later_file(path).read_text(errors="replace")
+    except OSError:
+        return False
+    return any(
+        line.strip() and not line.lstrip().startswith("#")
+        for line in text.splitlines()
+    )
+
+
+def launch(entry: dict) -> int:
+    key = entry["key"]
+    if entry["kind"] == "file" and not os.path.exists(key):
+        print(f"wj: missing file: {key}", file=sys.stderr)
+        return 1
+    cmd = ["mpv"]
+    # mpv's own watch_later wins when present; the journal only fills in when
+    # it is missing (fresh cache, another machine, cleaned watch_later dir).
+    if (
+        entry["kind"] == "file"
+        and not entry.get("completed")
+        and float(entry.get("position") or 0) > 1.0
+        and not watch_later_backed(key)
+    ):
+        cmd.append(f"--start={float(entry['position']):.3f}")
+    cmd += ["--", key]
+    try:
+        os.execvp("mpv", cmd)
+    except FileNotFoundError:
+        print("wj: mpv not found", file=sys.stderr)
+        return 1
+
+
+def run_fzf(lines: list[tuple[str, str]], header: str, pos: int | None = None) -> str | None:
+    args = [
+        "fzf", "--ansi", "--no-sort", "--delimiter=\t", "--with-nth=1",
+        "--height=~50%", "--prompt=watch > ", "--header=" + header,
+    ]
+    if pos:
+        args.append(f"--bind=load:pos({pos})")
+    payload = "".join(f"{display}\t{key}\n" for display, key in lines)
+    try:
+        proc = subprocess.run(
+            args, input=payload, text=True, stdout=subprocess.PIPE
+        )
+    except FileNotFoundError:
+        print("wj: fzf not found", file=sys.stderr)
+        return None
+    if proc.returncode in (1, 130):
+        return None
+    if proc.returncode != 0:
+        print(f"wj: fzf exited with status {proc.returncode}", file=sys.stderr)
+        return None
+    selected = proc.stdout.rstrip("\n")
+    if not selected:
+        return None
+    return selected.rsplit("\t", 1)[-1]
+
+
+def global_lines(entries: list[dict]) -> list[tuple[str, str]]:
+    width = max(len(status_pair(e)[0]) for e in entries)
+    lines = []
+    for entry in entries:
+        plain, coloured = status_pair(entry)
+        name = sanitize(entry["name"])
+        if len(name) > 80:
+            name = name[:77] + "…"
+        if entry["kind"] == "url":
+            where = urlparse(entry["key"]).netloc or "url"
+        else:
+            where = compact_dir(entry["dir"] or "")
+        display = (
+            f"{pad_status(plain, coloured, width)}  {name}  "
+            f"{DIM}{sanitize(where)}{RESET}  "
+            f"{DIM}{rel_time(entry['last_played'])}{RESET}"
+        )
+        lines.append((display, entry["key"]))
+    return lines
+
+
+def dir_lines(entries: list[dict]) -> list[tuple[str, str]]:
+    width = max(len(status_pair(e)[0]) for e in entries)
+    lines = []
+    for entry in entries:
+        plain, coloured = status_pair(entry)
+        when = rel_time(entry["last_played"]) if entry.get("last_played") else "never"
+        display = (
+            f"{pad_status(plain, coloured, width)}  "
+            f"{sanitize(entry['name'])}  {DIM}{when}{RESET}"
+        )
+        lines.append((display, entry["key"]))
+    return lines
+
+
+def recent_entries() -> list[dict]:
+    con = connect()
+    entries = [
+        dict(r)
+        for r in con.execute("SELECT * FROM entries ORDER BY last_played DESC")
+    ]
+    for entry in entries:
+        entry["missing"] = (
+            entry["kind"] == "file" and not os.path.exists(entry["key"])
+        )
+    return entries
+
+
+# =============================================================================
+# Commands
+# =============================================================================
+
+
+def cmd_pick_global() -> int:
+    entries = recent_entries()
+    if not entries:
+        print("wj: nothing recorded yet — play something in mpv first")
+        return 0
+    key = run_fzf(global_lines(entries), "Recent watches · enter: play · esc: cancel")
+    if key is None:
+        return 0
+    entry = next((e for e in entries if e["key"] == key), None)
+    return launch(entry) if entry else 1
+
+
+def cmd_pick_dir(dir_arg: str) -> int:
+    entries, root = list_dir_entries(dir_arg)
+    if not entries:
+        print(f"wj: no videos or history in {shorten(root)}", file=sys.stderr)
+        return 1
+    header = f"{shorten(root)} · enter: play · esc: cancel"
+    key = run_fzf(dir_lines(entries), header, pos=default_index(entries))
+    if key is None:
+        return 0
+    entry = next((e for e in entries if e["key"] == key), None)
+    return launch(entry) if entry else 1
+
+
+def cmd_ls(args: list[str]) -> int:
+    if args:
+        if len(args) != 1:
+            print("usage: wj ls [dir]", file=sys.stderr)
+            return 2
+        entries, _ = list_dir_entries(args[0])
+        if not entries:
+            print("no entries")
+            return 0
+        width = max(len(status_pair(e)[0]) for e in entries)
+        pos = default_index(entries)
+        for index, entry in enumerate(entries, 1):
+            plain, _ = status_pair(entry)
+            when = rel_time(entry["last_played"]) if entry.get("last_played") else "never"
+            mark = ">" if index == pos else " "
+            print(f"{mark} {plain:<{width}}  {sanitize(entry['name'])}  {when}")
+        return 0
+    entries = recent_entries()
+    if not entries:
+        print("no entries")
+        return 0
+    width = max(len(status_pair(e)[0]) for e in entries)
+    for entry in entries:
+        plain, _ = status_pair(entry)
+        if entry["kind"] == "url":
+            where = urlparse(entry["key"]).netloc or "url"
+        else:
+            where = compact_dir(entry["dir"] or "")
+        print(
+            f"{plain:<{width}}  {sanitize(entry['name'])}  {where}  "
+            f"{rel_time(entry['last_played'])}"
+        )
+    return 0
+
+
+def cmd_last(args: list[str]) -> int:
+    path_only = False
+    open_it = False
+    target = None
+    for arg in args:
+        if arg in ("-p", "--path"):
+            path_only = True
+        elif arg in ("-o", "--open"):
+            open_it = True
+        elif arg.startswith("-"):
+            print(f"wj: unknown option for last: {arg}", file=sys.stderr)
+            return 2
+        elif target is None:
+            target = arg
+        else:
+            print("usage: wj last <dir> [-o|--open] [-p|--path]", file=sys.stderr)
+            return 2
+    if target is None:
+        print("usage: wj last <dir> [-o|--open] [-p|--path]", file=sys.stderr)
+        return 2
+    expanded = os.path.abspath(os.path.expanduser(target))
+    if os.path.isfile(expanded):
+        expanded = os.path.dirname(expanded)
+    root = canonical_dir(expanded)
+    con = connect()
+    row = con.execute(
+        "SELECT * FROM entries WHERE kind='file' AND dir=? "
+        "ORDER BY last_played DESC LIMIT 1",
+        (root,),
+    ).fetchone()
+    if row is None:
+        print(f"wj: no history in {shorten(root)}", file=sys.stderr)
+        return 1
+    entry = dict(row)
+    entry["missing"] = not os.path.exists(entry["key"])
+    if path_only:
+        print(entry["key"])
+        return 0
+    if open_it:
+        return launch(entry)
+    plain, _ = status_pair(entry)
+    print(entry["key"])
+    print(f"{plain} · last played {rel_time(entry['last_played'])}")
+    return 0
+
+
+def cmd_mark(args: list[str], action: str) -> int:
+    if len(args) != 1:
+        print(f"usage: wj {action} <path|url>", file=sys.stderr)
+        return 2
+    key, _ = resolve_key(args[0])
+    if action == "done":
+        # Reuse the recorder path so a finished file also loses its watch_later
+        # resume point at the end position.
+        record_done(args[0], 0.0)
+        print(f"marked done: {key}")
+        return 0
+    now = int(time.time())
+    con = connect()
+    row = con.execute("SELECT key FROM entries WHERE key=?", (key,)).fetchone()
+    if action == "rm":
+        if row is None:
+            print(f"wj: not in journal: {key}", file=sys.stderr)
+            return 1
+        with con:
+            con.execute("DELETE FROM entries WHERE key=?", (key,))
+        print(f"removed: {key}")
+        return 0
+    if row is None:
+        print(f"wj: not in journal: {key}", file=sys.stderr)
+        return 1
+    with con:
+        con.execute(
+            "UPDATE entries SET completed=0, position=0, last_played=? WHERE key=?",
+            (now, key),
+        )
+    print(f"marked {action}: {key}")
+    return 0
+
+
+def cmd_record(args: list[str]) -> int:
+    """Hidden backend for watch-journal.lua: _record open|pos|done ..."""
+    if len(args) < 2:
+        return 2
+    event, raw = args[0], args[1]
+    try:
+        if event == "open":
+            duration = float(args[2]) if len(args) > 2 else 0.0
+            title = args[3] if len(args) > 3 else ""
+            record_open(raw, duration, title)
+        elif event == "pos":
+            position = float(args[2]) if len(args) > 2 else 0.0
+            duration = float(args[3]) if len(args) > 3 else 0.0
+            record_position(raw, position, duration)
+        elif event == "done":
+            duration = float(args[2]) if len(args) > 2 else 0.0
+            record_done(raw, duration)
+        else:
+            return 2
+    except (ValueError, sqlite3.Error, OSError) as exc:
+        print(f"wj _record: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    if not argv:
+        return cmd_pick_global()
+    cmd = argv[0]
+    if cmd in ("-h", "--help", "help"):
+        print(HELP, end="")
+        return 0
+    if cmd == "pick":
+        if len(argv) > 2:
+            print("usage: wj pick [dir]", file=sys.stderr)
+            return 2
+        return cmd_pick_dir(argv[1]) if len(argv) == 2 else cmd_pick_global()
+    if cmd == "ls":
+        return cmd_ls(argv[1:])
+    if cmd == "last":
+        return cmd_last(argv[1:])
+    if cmd in ("done", "undo", "rm"):
+        return cmd_mark(argv[1:], cmd)
+    if cmd == "_record":
+        return cmd_record(argv[1:])
+    if cmd.startswith("-"):
+        print(f"wj: unknown option: {cmd}\nTry 'wj --help'.", file=sys.stderr)
+        return 2
+    if os.path.isdir(os.path.expanduser(cmd)):
+        if len(argv) > 1:
+            print("usage: wj [dir]", file=sys.stderr)
+            return 2
+        return cmd_pick_dir(cmd)
+    print(f"wj: not a directory or known command: {cmd}\nTry 'wj --help'.", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
