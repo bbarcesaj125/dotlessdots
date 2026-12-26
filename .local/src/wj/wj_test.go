@@ -1,0 +1,633 @@
+package main
+
+import (
+	"database/sql"
+	"fmt"
+	"image/png"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	"github.com/gdamore/tcell/v2"
+)
+
+func setupEnv(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("WJ_DB", filepath.Join(dir, "journal.db"))
+	t.Setenv("WJ_BACKUP", filepath.Join(dir, "backup.db"))
+	t.Setenv("WJ_CACHE", filepath.Join(dir, "cache"))
+	t.Setenv("WJ_WATCH_LATER_DIR", filepath.Join(dir, "wl"))
+	t.Setenv("WJ_CONFIG", filepath.Join(dir, "none.toml"))
+	t.Setenv("WJ_THEME", "")
+	t.Setenv("WJ_PICKER", "")
+	themeOverride = ""
+	return dir
+}
+
+func writeDummy(t *testing.T, path string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("not really a video"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func setupMedia(t *testing.T, dir string) (string, string) {
+	t.Helper()
+	a := filepath.Join(dir, "media", "Show A", "Season 1")
+	b := filepath.Join(dir, "media", "Show B")
+	for n := 1; n <= 3; n++ {
+		writeDummy(t, filepath.Join(a, fmt.Sprintf("Show S01E%02d.mp4", n)))
+	}
+	writeDummy(t, filepath.Join(b, "Show B S01E01.mp4"))
+	return a, b
+}
+
+func byKey(rows []Row, key string) *Row {
+	for i := range rows {
+		if rows[i].Key == key {
+			return &rows[i]
+		}
+	}
+	return nil
+}
+
+func TestExtractGlobalFlags(t *testing.T) {
+	flags, rest, err := extractGlobalFlags([]string{"files", "--fzf", "--theme=nord", "--list-themes"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if flags.picker != "fzf" || flags.theme != "nord" || !flags.listTheme || len(rest) != 1 || rest[0] != "files" {
+		t.Fatalf("unexpected flags: %+v rest=%v", flags, rest)
+	}
+	flags, rest, err = extractGlobalFlags([]string{"--picker", "tui", "x", "--theme", "dracula"})
+	if err != nil || flags.picker != "tui" || flags.theme != "dracula" || len(rest) != 1 || rest[0] != "x" {
+		t.Fatalf("unexpected flags: %+v rest=%v err=%v", flags, rest, err)
+	}
+	if _, _, err := extractGlobalFlags([]string{"--picker"}); err == nil || !strings.Contains(err.Error(), "missing value for --picker") {
+		t.Fatalf("expected missing picker value error, got %v", err)
+	}
+	if _, _, err := extractGlobalFlags([]string{"--theme"}); err == nil || !strings.Contains(err.Error(), "missing value for --theme") {
+		t.Fatalf("expected missing theme value error, got %v", err)
+	}
+}
+
+func TestFuzzyMatch(t *testing.T) {
+	if score, hits, ok := fuzzyMatch("", "anything"); !ok || score != 0 || len(hits) != 0 {
+		t.Fatalf("empty query should match everything: %v %v %v", score, hits, ok)
+	}
+	_, fuzzyHits, ok := fuzzyMatch("ac", "abc")
+	if !ok || len(fuzzyHits) != 2 || !fuzzyHits[0] || !fuzzyHits[2] {
+		t.Fatalf("fuzzy subsequence hits wrong: %v", fuzzyHits)
+	}
+	_, subHits, ok := fuzzyMatch("ABC", "xxabc")
+	if !ok || !subHits[2] || !subHits[3] || !subHits[4] {
+		t.Fatalf("substring hits wrong: %v", subHits)
+	}
+	fuzzyScore, _, _ := fuzzyMatch("ac", "abc")
+	subScore, _, _ := fuzzyMatch("abc", "xxabc")
+	if subScore <= fuzzyScore {
+		t.Fatalf("contiguous match should outscore fuzzy: %d <= %d", subScore, fuzzyScore)
+	}
+	text := "S01E08 - Missing Hearts [BD]"
+	_, termHits, ok := fuzzyMatch("heart", text)
+	start := strings.Index(strings.ToLower(text), "heart")
+	if !ok || len(termHits) != 5 {
+		t.Fatalf("expected exact word hits, got %v ok=%v", termHits, ok)
+	}
+	for i := 0; i < 5; i++ {
+		if !termHits[start+i] {
+			t.Fatalf("missing hit index %d in %v", start+i, termHits)
+		}
+	}
+	if _, _, ok := fuzzyMatch("show e02", "Show S01E02.mp4 · finished"); !ok {
+		t.Fatal("space-separated terms should be ANDed")
+	}
+	if _, _, ok := fuzzyMatch("show zzz", "Show S01E02.mp4"); ok {
+		t.Fatal("non-matching term should reject")
+	}
+	// Rune-indexed highlights for non-ASCII text.
+	utext := "café episode"
+	_, uhits, ok := fuzzyMatch("é", utext)
+	idx := strings.Index(utext, "é")
+	runeIdx := utf8.RuneCountInString(utext[:idx])
+	if !ok || len(uhits) != 1 || !uhits[runeIdx] {
+		t.Fatalf("unicode highlight wrong: %v want rune %d", uhits, runeIdx)
+	}
+}
+
+func TestFuzzyRankingRegression(t *testing.T) {
+	prefix := "[Sav1or] Koukaku Kidoutai Stand Alone Complex (Ghost in the Shell Stand Alone Complex) - "
+	names := []string{
+		prefix + "S01E04 - Intercepter [BD].mkv",
+		prefix + "S01E08 - Missing Hearts [BD].mkv",
+		prefix + "S01E11 - Portrait [BD].mkv",
+		prefix + "S01E18 - Lost Heritage [BD].mkv",
+	}
+	entries := make([]*Entry, len(names))
+	for i, n := range names {
+		entries[i] = &Entry{Key: n, Name: n, Kind: "file"}
+	}
+	rows := sortRowsByScore(tuiDirRows(entries), "heart")
+	if len(rows) != 4 {
+		t.Fatalf("expected all 4 fuzzy rows, got %d", len(rows))
+	}
+	if !strings.Contains(rows[0].Entry.Name, "Missing Hearts") {
+		t.Fatalf("Missing Hearts should rank first, got %q", rows[0].Entry.Name)
+	}
+	if rows[0].Key != entries[1].Key {
+		t.Fatalf("unexpected top row: %s", rows[0].Key)
+	}
+	textRunes := []rune(rows[0].Text)
+	idx := strings.Index(strings.ToLower(rows[0].Text), "heart")
+	runeIdx := utf8.RuneCountInString(rows[0].Text[:idx])
+	if len(rows[0].Hits) != 5 {
+		t.Fatalf("expected 5 highlighted chars, got %v", rows[0].Hits)
+	}
+	for i := 0; i < 5; i++ {
+		if !rows[0].Hits[runeIdx+i] {
+			t.Fatalf("expected hit at rune %d, got %v", runeIdx+i, rows[0].Hits)
+		}
+	}
+	if runeIdx+5 > len(textRunes) {
+		t.Fatal("highlight out of range")
+	}
+}
+
+func TestRowSearchScopeAndRoles(t *testing.T) {
+	setupEnv(t)
+	entries := []*Entry{
+		{Key: "/x/Show S01E01.mp4", Kind: "file", Name: "Show S01E01.mp4", Dir: "/x", Completed: 1},
+		{Key: "/x/Show S01E02.mp4", Kind: "file", Name: "Show S01E02.mp4", Dir: "/x", Position: 12, Duration: 60, LastPlayed: time.Now().Unix()},
+		{Key: "/x/Show S01E03.mp4", Kind: "file", Name: "Show S01E03.mp4", Dir: "/x"},
+	}
+	rows := tuiDirRows(entries)
+	for _, row := range rows {
+		if utf8.RuneCountInString(row.Text) != len(row.Roles) {
+			t.Fatalf("roles do not align with runes for %q", row.Text)
+		}
+	}
+	finished := byKey(rows, entries[0].Key)
+	idx := strings.Index(finished.Text, "✓")
+	if idx < 0 || finished.Roles[utf8.RuneCountInString(finished.Text[:idx])] != "finished" {
+		t.Fatalf("finished role missing: %q", finished.Text)
+	}
+	if got := sortRowsByScore(rows, "started"); len(got) != 0 {
+		t.Fatalf("status text should not be searchable, got %d rows", len(got))
+	}
+	if got := sortRowsByScore(rows, "x"); len(got) != 0 {
+		// folder path is not part of the folder-list search chunk
+		t.Fatalf("directory path should not match folder rows, got %d rows", len(got))
+	}
+	found := sortRowsByScore(rows, "s01e02")
+	if len(found) != 1 || found[0].Key != entries[1].Key || len(found[0].Hits) != 6 {
+		t.Fatalf("filename search wrong: %+v", found)
+	}
+	inside := strings.Index(found[0].Text, "S01E02")
+	runeStart := utf8.RuneCountInString(found[0].Text[:inside])
+	for i := 0; i < 6; i++ {
+		if !found[0].Hits[runeStart+i] {
+			t.Fatalf("highlight indices not mapped to filename: %v start=%d", found[0].Hits, runeStart)
+		}
+	}
+	// Missing row gets error role, progress row gets progress role.
+	entries[0].Missing = true
+	rows = tuiDirRows(entries)
+	if r := byKey(rows, entries[0].Key); r.Roles[0] != "error" {
+		t.Fatalf("missing row should start with error role, got %q", r.Roles[0])
+	}
+	if r := byKey(rows, entries[1].Key); r.Roles[0] != "progress" {
+		t.Fatalf("in-progress row should start with progress role, got %q", r.Roles[0])
+	}
+}
+
+func TestDirsRowsSearchAndMarkers(t *testing.T) {
+	setupEnv(t)
+	now := time.Now().Unix()
+	dirs := []*Dir{
+		{Path: "/media/Show A/Season 1", LastOpened: now, Pinned: 1, Favorite: 1, Latest: &Entry{Completed: 1}},
+		{Path: "/media/Show B", LastOpened: now - 10},
+	}
+	rows := tuiDirsRows(dirs)
+	if rows[0].Search != compactDir(dirs[0].Path) {
+		t.Fatalf("dir search chunk should be compact path, got %q", rows[0].Search)
+	}
+	pinIdx := strings.Index(rows[0].Text, "📌")
+	starIdx := strings.Index(rows[0].Text, "★")
+	pinRune := utf8.RuneCountInString(rows[0].Text[:pinIdx])
+	starRune := utf8.RuneCountInString(rows[0].Text[:starIdx])
+	if rows[0].Roles[pinRune] != "accent" || rows[0].Roles[starRune] != "favorite" {
+		t.Fatalf("marker roles wrong: %q", rows[0].Roles)
+	}
+	if got := sortRowsByScore(rows, "finished"); len(got) != 0 {
+		t.Fatalf("dir status should not be searchable, got %d", len(got))
+	}
+	if got := sortRowsByScore(rows, "show season"); len(got) != 1 || got[0].Key != dirs[0].Path {
+		t.Fatalf("dir path search failed: %+v", got)
+	}
+}
+
+func TestThemesAndConfig(t *testing.T) {
+	dir := setupEnv(t)
+	for _, name := range themeNames {
+		spec, ok := themeSpecs[name]
+		if !ok {
+			t.Fatalf("theme %s missing from themeSpecs", name)
+		}
+		theme, err := resolveThemePalette(spec)
+		if err != nil || len(theme) != len(themeRoles) {
+			t.Fatalf("theme %s resolve failed: %v", name, err)
+		}
+	}
+	term, err := loadTheme("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if term["bg"] != tcell.ColorDefault || term["fg"] != tcell.ColorDefault {
+		t.Fatalf("terminal theme should use default fg/bg, got %v %v", term["bg"], term["fg"])
+	}
+	cfg := filepath.Join(dir, "config.toml")
+	if err := os.WriteFile(cfg, []byte("theme = \"tokyo-night\"\n[colors]\naccent = \"#ff9e64\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("WJ_CONFIG", cfg)
+	theme, err := loadTheme("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if theme["bg"] != tcell.NewRGBColor(0x1a, 0x1b, 0x26) {
+		t.Fatalf("config theme not applied: %v", theme["bg"])
+	}
+	if theme["accent"] != tcell.NewRGBColor(255, 158, 100) {
+		t.Fatalf("accent override not applied: %v", theme["accent"])
+	}
+	t.Setenv("WJ_THEME", "nord")
+	theme, err = loadTheme("")
+	if err != nil || theme["bg"] != tcell.NewRGBColor(0x2e, 0x34, 0x40) {
+		t.Fatalf("WJ_THEME should beat config: %v %v", theme["bg"], err)
+	}
+	theme, err = loadTheme("dracula")
+	if err != nil || theme["bg"] != tcell.NewRGBColor(0x28, 0x2a, 0x36) {
+		t.Fatalf("CLI theme should beat env/config: %v %v", theme["bg"], err)
+	}
+	// Invalid configs.
+	badCases := []struct{ content, needle string }{
+		{"theme = \"nope\"\n", "unknown theme"},
+		{"theme = \"nord\"\n[colors]\naccent = \"#zzzzzz\"\n", "invalid color"},
+		{"theme = \"nord\"\n[colors]\nwat = \"#ffffff\"\n", "unknown color role"},
+		{"theme = 123\n", "must be a string"},
+		{"theme = \"nord\"\n[colors\n", ""},
+	}
+	for _, tc := range badCases {
+		if err := os.WriteFile(cfg, []byte(tc.content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("WJ_CONFIG", cfg)
+		t.Setenv("WJ_THEME", "")
+		_, err := loadTheme("")
+		if err == nil || !strings.Contains(err.Error(), tc.needle) {
+			t.Fatalf("bad config %q: expected error containing %q, got %v", tc.content, tc.needle, err)
+		}
+	}
+}
+
+func TestTuiAppFlow(t *testing.T) {
+	dir := setupEnv(t)
+	a, b := setupMedia(t, dir)
+	e1 := filepath.Join(a, "Show S01E01.mp4")
+	e2 := filepath.Join(a, "Show S01E02.mp4")
+	b1 := filepath.Join(b, "Show B S01E01.mp4")
+	if _, err := recordOpen(e1, 60, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := recordPosition(e1, 5, 60); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := recordOpen(b1, 30, ""); err != nil {
+		t.Fatal(err)
+	}
+	db, _ := openDB()
+	_, _ = db.Exec(`UPDATE dirs SET last_opened = last_opened + 20 WHERE path=?`, b)
+	db.Close()
+	app := NewTuiApp("", false)
+	s := app.Screen()
+	if s.Kind != "dirs" || len(s.Rows) != 2 || s.Rows[0].Key != b || s.Rows[1].Key != a {
+		t.Fatalf("dirs ordering wrong: %+v", s.Rows)
+	}
+	if s.Cursor != 0 {
+		t.Fatalf("cursor should default to most recent folder, got %d", s.Cursor)
+	}
+	app.AppendQuery("show season")
+	if len(s.Rows) != 1 || s.Rows[0].Key != a || s.Cursor != 0 {
+		t.Fatalf("filter dirs wrong: %+v", s.Rows)
+	}
+	app.ToggleFlag("pin")
+	if app.Message != "pinned" {
+		t.Fatalf("expected pinned message, got %q", app.Message)
+	}
+	app.ToggleFlag("favorite")
+	if app.Message != "favorited" {
+		t.Fatalf("expected favorited message, got %q", app.Message)
+	}
+	app.ClearQuery()
+	if len(s.Rows) != 2 || s.Rows[0].Key != a || s.Rows[1].Key != b || s.Cursor != 1 {
+		t.Fatalf("after clear query, pinned A should be first and cursor on recent B: rows=%v cursor=%d", keysOf(s.Rows), s.Cursor)
+	}
+	rowA := s.Rows[0]
+	if !strings.Contains(rowA.Text, "📌") || !strings.Contains(rowA.Text, "★") {
+		t.Fatalf("pinned+favorite row missing markers: %q", rowA.Text)
+	}
+	app.AppendQuery("show season")
+	if entry, play := app.Activate(); play || entry != nil || app.Screen().Kind != "folder" || len(app.Stack) != 2 {
+		t.Fatalf("Enter should open folder without playing")
+	}
+	folder := app.Screen()
+	if len(folder.Rows) != 3 || folder.Rows[0].Entry.Name != "Show S01E01.mp4" || folder.Rows[2].Entry.Name != "Show S01E03.mp4" {
+		t.Fatalf("folder rows wrong: %v", keysOf(folder.Rows))
+	}
+	if folder.Cursor != 0 {
+		t.Fatalf("folder cursor should be on E01 in-progress, got %d", folder.Cursor)
+	}
+	app.AppendQuery("started")
+	if len(app.Screen().Rows) != 0 {
+		t.Fatalf("status words must not match: %v", keysOf(app.Screen().Rows))
+	}
+	app.AppendQuery(" season")
+	if len(app.Screen().Rows) != 0 {
+		t.Fatalf("folder name must not match folder rows: %v", keysOf(app.Screen().Rows))
+	}
+	app.ClearQuery()
+	app.AppendQuery("s01e02")
+	m := app.Screen().Rows
+	if len(m) != 1 || m[0].Key != e2 || app.Screen().Cursor != 0 {
+		t.Fatalf("filename filter wrong: %v", keysOf(m))
+	}
+	idx := strings.Index(m[0].Text, "S01E02")
+	runeStart := utf8.RuneCountInString(m[0].Text[:idx])
+	for i := 0; i < 6; i++ {
+		if !m[0].Hits[runeStart+i] {
+			t.Fatalf("filename highlight mapping wrong: %v start=%d", m[0].Hits, runeStart)
+		}
+	}
+	app.ClearQuery()
+	target := previewTarget(app.Screen(), app.CurrentRow())
+	if target == nil || target.File != e1 || !strings.Contains(target.Info[1], "▶") {
+		t.Fatalf("preview target wrong: %+v", target)
+	}
+	entry, play := app.Activate()
+	if !play || entry == nil || entry.Key != e1 {
+		t.Fatalf("expected play E01, got %+v play=%v", entry, play)
+	}
+	if err := recordDone(e1, 60); err != nil {
+		t.Fatal(err)
+	}
+	app.AfterMpv()
+	if app.Screen().Cursor != 1 || app.Screen().Rows[1].Key != e2 {
+		t.Fatalf("after mpv cursor should advance to E02: cursor=%d rows=%v", app.Screen().Cursor, keysOf(app.Screen().Rows))
+	}
+	if !strings.Contains(app.Screen().Rows[0].Text, "✓ finished") {
+		t.Fatalf("E01 should show finished: %q", app.Screen().Rows[0].Text)
+	}
+	app.AppendQuery("finished")
+	if len(app.Screen().Rows) != 0 {
+		t.Fatalf("finished status must not match: %v", keysOf(app.Screen().Rows))
+	}
+	app.ClearQuery()
+	app.GoBack()
+	if len(app.Stack) != 1 || app.Screen().Kind != "dirs" || app.Screen().Cursor != 0 || app.Screen().Rows[0].Key != a {
+		t.Fatalf("back should return to quick watch with A recent: stack=%d rows=%v cursor=%d", len(app.Stack), keysOf(app.Screen().Rows), app.Screen().Cursor)
+	}
+	app.GoBack()
+	if app.Running {
+		t.Fatal("back on quick watch should exit")
+	}
+	// Start directly in a folder; back lands on quick watch.
+	app2 := NewTuiApp(a, false)
+	if len(app2.Stack) != 2 || app2.Screen().Kind != "folder" || app2.Screen().Cursor != 1 {
+		t.Fatalf("start_dir stack wrong: depth=%d cursor=%d", len(app2.Stack), app2.Screen().Cursor)
+	}
+	app2.GoBack()
+	if app2.Screen().Kind != "dirs" || !app2.Running {
+		t.Fatal("back from direct folder should land on quick watch")
+	}
+	app2.GoBack()
+	if app2.Running {
+		t.Fatal("second back should exit")
+	}
+	// Files screen with URL.
+	url := "https://example.com/watch?v=abc"
+	if _, err := recordOpen(url, 120, "Example Clip"); err != nil {
+		t.Fatal(err)
+	}
+	if err := recordPosition(url, 30, 120); err != nil {
+		t.Fatal(err)
+	}
+	appf := NewTuiApp("", true)
+	if appf.Screen().Kind != "files" || len(appf.Screen().Rows) == 0 || appf.Screen().Rows[0].Key != url {
+		t.Fatalf("files screen wrong: %v", keysOf(appf.Screen().Rows))
+	}
+	pt := previewTarget(appf.Screen(), appf.CurrentRow())
+	if pt == nil || pt.File != "" || !strings.Contains(pt.Info[0], "Example Clip") || !strings.Contains(pt.Info[1], "▶ 25%") {
+		t.Fatalf("URL preview wrong: %+v", pt)
+	}
+	// Missing file shows an error instead of playing.
+	mfile := filepath.Join(dir, "media", "Missing", "ep.mp4")
+	writeDummy(t, mfile)
+	if _, err := recordOpen(mfile, 10, ""); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(mfile)
+	appm := NewTuiApp(filepath.Dir(mfile), false)
+	if entry, play := appm.Activate(); play || entry != nil || !strings.HasPrefix(appm.Message, "missing file") {
+		t.Fatalf("missing file should not play; message=%q", appm.Message)
+	}
+	// Never-played folder preview falls back to its first video.
+	c := filepath.Join(dir, "media", "Show C")
+	writeDummy(t, filepath.Join(c, "c1.mp4"))
+	if v, ok := toggleDirFlag(c, "pin"); !ok || v != 1 {
+		t.Fatalf("toggle dir pin failed")
+	}
+	if v, ok := toggleDirFlag(c, "pin"); !ok || v != 0 {
+		t.Fatalf("toggle dir unpin failed")
+	}
+	appc := NewTuiApp("", false)
+	appc.AppendQuery("show c")
+	if len(appc.Screen().Rows) != 1 {
+		t.Fatalf("expected C row, got %v", keysOf(appc.Screen().Rows))
+	}
+	appc.Activate()
+	ptc := previewTarget(appc.Screen(), appc.CurrentRow())
+	if appc.Screen().Kind != "folder" || ptc == nil || ptc.File != filepath.Join(c, "c1.mp4") {
+		t.Fatalf("never-played preview wrong: %+v", ptc)
+	}
+}
+
+func keysOf(rows []Row) []string {
+	out := make([]string, len(rows))
+	for i, r := range rows {
+		out[i] = r.Key
+	}
+	return out
+}
+
+func TestLayoutAndMouse(t *testing.T) {
+	layout := tuiLayout(2, 24, 100, true)
+	if !layout.ShowPreview || layout.ListWidth < 40 || layout.ImageRows < 3 || layout.PreviewX+layout.PreviewWidth >= 100 {
+		t.Fatalf("wide layout wrong: %+v", layout)
+	}
+	if tuiLayout(1, 24, 70, true).ShowPreview {
+		t.Fatal("narrow layout should hide preview")
+	}
+	setupEnv(t)
+	dir := t.TempDir()
+	a, _ := setupMedia(t, dir)
+	e3 := filepath.Join(a, "Show S01E03.mp4")
+	r := &TuiRenderer{layout: tuiLayout(2, 24, 100, true), lastClickRow: -1}
+	app := NewTuiApp(a, false)
+	backLayout := r.layout
+	r.HandleMouse(app, backLayout.BackX0, 0, tcell.Button1, tcell.ModNone)
+	if len(app.Stack) != 1 || app.Screen().Kind != "dirs" {
+		t.Fatalf("clicking Back should go back, stack=%d kind=%s", len(app.Stack), app.Screen().Kind)
+	}
+	app = NewTuiApp(a, false)
+	r.layout = tuiLayout(2, 24, 100, true)
+	y := r.layout.ListTop + 2
+	if _, play := r.HandleMouse(app, 5, y, tcell.Button1, tcell.ModNone); play || app.Screen().Cursor != 2 {
+		t.Fatalf("single click should select row 2, cursor=%d play=%v", app.Screen().Cursor, play)
+	}
+	entry, play := r.HandleMouse(app, 5, y, tcell.Button1, tcell.ModNone)
+	if !play || entry == nil || entry.Key != e3 {
+		t.Fatalf("double click should play E03, got %+v play=%v", entry, play)
+	}
+	r.HandleMouse(app, 5, y, tcell.WheelUp, tcell.ModNone)
+	if app.Screen().Cursor != 0 {
+		t.Fatalf("wheel up should move cursor up, got %d", app.Screen().Cursor)
+	}
+	app.TogglePreview()
+	if app.PreviewOn {
+		t.Fatal("preview toggle failed")
+	}
+}
+
+func TestThumbnails(t *testing.T) {
+	if _, err := exec.LookPath("ffmpegthumbnailer"); err != nil {
+		t.Skip("ffmpegthumbnailer not installed")
+	}
+	dir := setupEnv(t)
+	video := filepath.Join(dir, "clip.mp4")
+	// Prefer the test sample if present; otherwise synthesise one with ffmpeg.
+	sample := "/tmp/opencode/wj-test/sample.mp4"
+	if data, err := os.ReadFile(sample); err == nil {
+		_ = os.WriteFile(video, data, 0o644)
+	} else {
+		cmd := exec.Command("ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=duration=2:size=160x120:rate=10", "-c:v", "libx264", "-pix_fmt", "yuv420p", video)
+		if err := cmd.Run(); err != nil {
+			t.Skip("cannot create test video")
+		}
+	}
+	if p, ok := thumbCachePath(video); !ok || fileExists(p) {
+		t.Fatal("cache should start empty")
+	}
+	done := make(chan struct{}, 1)
+	first := requestThumbnail(video, func() { done <- struct{}{} })
+	if first != "" {
+		t.Fatalf("first request should schedule generation, got cached %q", first)
+	}
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("thumbnail generation timed out")
+	}
+	second := requestThumbnail(video, nil)
+	if second == "" || !fileExists(second) {
+		t.Fatalf("second request should return cached path, got %q", second)
+	}
+	f, err := os.Open(second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := png.DecodeConfig(f); err != nil {
+		t.Fatalf("cached thumbnail is not a valid PNG: %v", err)
+	}
+	f.Close()
+	fit, ok := fitImage(second, 20, 5, 1)
+	if !ok || fit.Bounds().Dx() != 20 || fit.Bounds().Dy() != 10 {
+		t.Fatalf("fitImage scale 1 size wrong: %v %v", fit, ok)
+	}
+	fitHi, ok := fitImage(second, 20, 5, 10)
+	if !ok || fitHi.Bounds().Dx() != 200 || fitHi.Bounds().Dy() != 100 {
+		t.Fatalf("fitImage scale 10 size wrong: %v %v", fitHi, ok)
+	}
+	pngData := imagePNGBytes(fit)
+	if len(pngData) < 8 || string(pngData[1:4]) != "PNG" {
+		t.Fatal("PNG encoding failed")
+	}
+	seq := kittyTransmitSequence(pngData, 777, 20, 5, 2, 10)
+	if !strings.HasPrefix(seq, "\x1b[3;11H") || !strings.Contains(seq, "f=100") || !strings.Contains(seq, "i=777") ||
+		!strings.Contains(seq, "c=20") || !strings.Contains(seq, "r=5") || !strings.Contains(seq, "a=T") {
+		t.Fatalf("kitty sequence malformed: %q", seq)
+	}
+	big := make([]byte, 5000)
+	seq2 := kittyTransmitSequence(big, 778, 20, 5, 0, 0)
+	if strings.Count(seq2, "\x1b_G") < 2 || !strings.Contains(seq2, "m=1") || !strings.Contains(seq2, "m=0") {
+		t.Fatalf("large kitty payload should chunk with m=1/m=0: %q", seq2)
+	}
+	if !strings.Contains(kittyDeleteSequence(0), "a=d,d=A") || !strings.Contains(kittyDeleteSequence(778), "i=778") {
+		t.Fatal("kitty delete sequence wrong")
+	}
+	old := second
+	future := time.Now().Add(100 * time.Second)
+	_ = os.Chtimes(video, future, future)
+	if p2, _ := thumbCachePath(video); p2 == old {
+		t.Fatal("cache key should change after mtime changes")
+	}
+}
+
+func TestDatabaseMigration(t *testing.T) {
+	dir := setupEnv(t)
+	dbPath := filepath.Join(dir, "old.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`
+CREATE TABLE entries (
+    key TEXT PRIMARY KEY, kind TEXT NOT NULL, dir TEXT, name TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '', duration REAL NOT NULL DEFAULT 0,
+    position REAL NOT NULL DEFAULT 0, completed INTEGER NOT NULL DEFAULT 0,
+    first_seen INTEGER NOT NULL, last_played INTEGER NOT NULL,
+    play_count INTEGER NOT NULL DEFAULT 0);
+INSERT INTO entries VALUES ('/x/Old1/e1.mkv','file','/x/Old1','e1.mkv','',600,10,0,100,300,2);
+INSERT INTO entries VALUES ('/x/Old2/e2.mkv','file','/x/Old2','e2.mkv','',600,0,1,150,200,3);
+INSERT INTO entries VALUES ('https://u/v','url',NULL,'v','',60,5,0,50,400,1);`)
+	db.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("WJ_DB", dbPath)
+	dirs := allDirs()
+	if len(dirs) != 2 {
+		t.Fatalf("expected 2 migrated dirs, got %d", len(dirs))
+	}
+	byPath := map[string]*Dir{}
+	for _, d := range dirs {
+		byPath[d.Path] = d
+	}
+	if byPath["/x/Old1"].LastOpened != 300 || byPath["/x/Old2"].LastOpened != 200 {
+		t.Fatalf("migration last_opened wrong: %+v", byPath)
+	}
+	if byPath["/x/Old1"].OpenCount != 2 || byPath["/x/Old2"].OpenCount != 3 {
+		t.Fatalf("migration open_count wrong: %+v", byPath)
+	}
+	ordered := orderDirs(dirs)
+	if len(ordered) != 2 || ordered[0].Path != "/x/Old1" {
+		t.Fatalf("migrated order wrong: %v", ordered)
+	}
+}

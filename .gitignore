@@ -19,7 +19,6 @@
 !.local/bin/wallpaper-rotate
 !.local/bin/waybar-disk
 !.local/bin/waybar-weather
-!.local/bin/wj
 
 # Local credentials and machine-specific settings.
 .config/iptv/*

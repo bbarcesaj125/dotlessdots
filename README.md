@@ -34,6 +34,7 @@ working tree and the `dotfiles` wrapper as the Git frontend.
 | `.config/xkb/symbols/` | Custom XKB layouts (Arabic transliteration) |
 | `.config/systemd/user/` | User units and timers |
 | `.local/bin/` | Custom executables |
+| `.local/src/wj/` | Go sources for `wj` (built to `.local/bin/wj`) |
 | `.agents/skills/` | Agent skills |
 | `AGENTS.md` | Agent instructions |
 
@@ -55,10 +56,19 @@ working tree and the `dotfiles` wrapper as the Git frontend.
 | `rsyncvps` | VPS backup helper |
 | `vid-download` | Downloads a clipboard `yt-dlp` command |
 | `iptv` | Small command-line IPTV client for public subscriptions |
-| `wj` | Watch journal for mpv: custom TUI (thumbnails, themes, quick watch, pins/favorites) plus fzf mode and Drive snapshots |
+| `wj` | Watch journal for mpv (Go): custom TUI (thumbnails, themes, quick watch, pins/favorites) plus fzf mode and Drive snapshots |
 | `img-pdf` | Build a document-like PDF from images |
 | `ovh-debian-bootstrap` | Harden a fresh OVH Debian VPS |
 | `dotfiles` | Git wrapper for the bare repository |
+
+## Building wj
+
+`wj` is a Go program; its sources live in `.local/src/wj/` and the binary
+at `.local/bin/wj` is ignored by Git. Rebuild it with:
+
+```bash
+cd ~/.local/src/wj && go build -o ~/.local/bin/wj .
+```
 
 ## Local configuration
 
