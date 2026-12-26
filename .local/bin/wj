@@ -906,14 +906,85 @@ def pad_cells(text: str, width: int) -> str:
     return clipped + " " * max(0, width - text_cells(clipped))
 
 
-def fuzzy_match(query: str, text: str) -> set[int] | None:
-    """Case-insensitive subsequence match; space-separated terms are ANDed.
+def _match_term(text: str, low: str, origin: list[int], term: str) -> tuple[int, set[int]] | None:
+    """Best match for one term: contiguous substring beats scattered fuzzy."""
+    length = len(term)
+    if length == 0:
+        return 0, set()
+    best: tuple[int, set[int]] | None = None
+    # 1. Contiguous substring occurrences, preferring word boundaries.
+    start = low.find(term)
+    while start >= 0:
+        original_start = origin[start]
+        original_end = origin[start + length - 1]
+        before = original_start == 0 or not text[original_start - 1].isalnum()
+        after = original_end + 1 >= len(text) or not text[original_end + 1].isalnum()
+        score = 1000 + length * 50
+        if before:
+            score += 300
+        if after:
+            score += 80
+        if before and after:
+            score += 120
+        score -= min(original_start, 400) // 8
+        hits = {origin[i] for i in range(start, start + length)}
+        if best is None or score > best[0]:
+            best = (score, hits)
+        start = low.find(term, start + 1)
+    if best is not None:
+        return best
+    # 2. Fuzzy subsequence: try each possible first character and keep the
+    # alignment with the most contiguous runs, word starts and fewest gaps.
+    cap = 1000 + length * 50 - 1
+    for first in range(len(low)):
+        if low[first] != term[0]:
+            continue
+        positions = [first]
+        pos = first
+        ok = True
+        for ch in term[1:]:
+            pos = low.find(ch, pos + 1)
+            if pos < 0:
+                ok = False
+                break
+            positions.append(pos)
+        if not ok:
+            continue
+        original_positions = [origin[p] for p in positions]
+        score = 200 + length * 5
+        boundaries = 0
+        run = 1
+        for index, original_pos in enumerate(original_positions):
+            if original_pos == 0 or not text[original_pos - 1].isalnum():
+                boundaries += 1
+            if index > 0:
+                if original_positions[index] == original_positions[index - 1] + 1:
+                    run += 1
+                    score += 25 + run * 8
+                else:
+                    run = 1
+        score += boundaries * 25
+        span = original_positions[-1] - original_positions[0] + 1
+        gaps = span - len(original_positions)
+        score -= gaps * 3
+        score -= min(original_positions[0], 400) // 8
+        score = min(score, cap)
+        hits = set(original_positions)
+        if best is None or score > best[0]:
+            best = (score, hits)
+    return best
 
-    Returns the set of character indices in text to highlight, or None.
+
+def fuzzy_match(query: str, text: str) -> tuple[int, set[int]] | None:
+    """Score and highlight a case-insensitive fuzzy match.
+
+    Space-separated terms are ANDed. Returns (score, highlighted character
+    indices) or None. Contiguous matches (especially whole words) score much
+    higher than scattered subsequences, so callers can order results by score.
     """
     terms = query.casefold().split()
     if not terms:
-        return set()
+        return 0, set()
     lowered: list[str] = []
     origin: list[int] = []
     for index, ch in enumerate(text):
@@ -921,16 +992,15 @@ def fuzzy_match(query: str, text: str) -> set[int] | None:
             lowered.append(part)
             origin.append(index)
     low = "".join(lowered)
+    total = 0
     hits: set[int] = set()
     for term in terms:
-        start = 0
-        for ch in term:
-            found = low.find(ch, start)
-            if found < 0:
-                return None
-            hits.add(origin[found])
-            start = found + 1
-    return hits
+        matched = _match_term(text, low, origin, term)
+        if matched is None:
+            return None
+        total += matched[0]
+        hits |= matched[1]
+    return total, hits
 
 
 def status_role(entry: dict) -> str:
@@ -1494,14 +1564,19 @@ class TuiApp:
         screen.default_cursor = max(0, default_idx)
         rows = []
         has_query = bool(screen.query.strip())
-        for row in all_rows:
-            if has_query:
-                hits = fuzzy_match(screen.query, row["text"])
-                if hits is None:
+        if has_query:
+            ranked = []
+            for order, row in enumerate(all_rows):
+                matched = fuzzy_match(screen.query, row["text"])
+                if matched is None:
                     continue
-                rows.append({**row, "hits": hits})
-            else:
-                rows.append({**row, "hits": set()})
+                score, hits = matched
+                ranked.append((-score, order, {**row, "hits": hits}))
+            # Best match first; equal scores keep the screen's original order.
+            ranked.sort(key=lambda item: (item[0], item[1]))
+            rows = [item[2] for item in ranked]
+        else:
+            rows = [{**row, "hits": set()} for row in all_rows]
         screen.rows = rows
         if not rows:
             screen.cursor = 0
