@@ -978,6 +978,13 @@ def tui_file_rows(entries: list[dict]) -> list[dict]:
 
 _thumb_lock = threading.Lock()
 _thumb_pending: set[str] = set()
+# Bump THUMB_VERSION when changing the extraction parameters so old cached
+# frames with the previous size/quality are not reused.
+THUMB_SIZE = 720
+THUMB_VERSION = "v2"
+# Kitty scales the transmitted PNG down to the cell rectangle, so send a
+# high-resolution image instead of a cols x (rows*2) pixel one.
+KITTY_PIXEL_SCALE = 10
 
 
 def thumb_dir() -> Path:
@@ -994,7 +1001,7 @@ def thumb_cache_path(file_path: str) -> Path | None:
     except OSError:
         return None
     digest = hashlib.sha1(
-        f"{file_path}|{st.st_mtime_ns}|{st.st_size}".encode()
+        f"{file_path}|{st.st_mtime_ns}|{st.st_size}|{THUMB_VERSION}|{THUMB_SIZE}".encode()
     ).hexdigest()[:20]
     return thumb_dir() / f"{digest}.png"
 
@@ -1006,7 +1013,7 @@ def generate_thumb(file_path: str, dest: Path) -> bool:
         res = subprocess.run(
             [
                 "ffmpegthumbnailer", "-i", file_path, "-o", str(tmp),
-                "-s", "360", "-q", "8", "-t", "10%",
+                "-s", str(THUMB_SIZE), "-q", "9", "-t", "10%",
             ],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -1056,9 +1063,14 @@ def request_thumbnail(file_path: str | None) -> Path | None:
     return None
 
 
-def fit_image(thumb_path: Path, cols: int, rows: int):
-    """Fit a thumbnail to cols x (rows*2) pixels; returns a Pillow RGB image."""
-    if cols < 2 or rows < 1:
+def fit_image(thumb_path: Path, cols: int, rows: int, scale: int = 1):
+    """Fit a thumbnail to (cols*scale) x (rows*2*scale) pixels.
+
+    scale=1 is the half-block grid (one pixel per cell column, two per row).
+    Kitty graphics uses a larger scale so the image stays sharp after the
+    terminal scales it into the preview pane.
+    """
+    if cols < 2 or rows < 1 or scale < 1:
         return None
     try:
         from PIL import Image
@@ -1069,7 +1081,7 @@ def fit_image(thumb_path: Path, cols: int, rows: int):
             image = source.convert("RGB")
     except Exception:
         return None
-    box = (cols, rows * 2)
+    box = (cols * scale, rows * 2 * scale)
     image.thumbnail(box, Image.LANCZOS)
     canvas = Image.new("RGB", box, (0, 0, 0))
     canvas.paste(image, ((box[0] - image.width) // 2, (box[1] - image.height) // 2))
@@ -1546,7 +1558,7 @@ class TuiRenderer:
         rows = layout["image_rows"]
         if cols < 2 or rows < 1:
             return
-        image = fit_image(thumb_path, cols, rows)
+        image = fit_image(thumb_path, cols, rows, scale=KITTY_PIXEL_SCALE)
         if image is None:
             return
         png = image_to_png_bytes(image)
