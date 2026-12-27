@@ -7,6 +7,7 @@ import (
 	"image"
 	"image/color"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 	"unicode"
@@ -24,6 +25,16 @@ type RLayout struct {
 	PreviewWidth        int
 	ImageY, ImageRows   int
 	BackX0, BackX1      int
+
+	GridMode        bool
+	GridCols        int
+	GridRowsVis     int
+	GridX0, GridY0  int
+	TileW           int
+	TileImgRows     int
+	TileCaptionRows int
+	TileBlockH      int
+	TileGapX        int
 }
 
 func tuiLayout(stackDepth, height, width int, previewOn bool) RLayout {
@@ -63,6 +74,38 @@ func tuiLayout(stackDepth, height, width int, previewOn bool) RLayout {
 	return l
 }
 
+const (
+	gridTileW      = 16
+	gridTileImgH   = 5
+	gridCaptionH   = 3
+	gridIndicatorH = 1
+	gridGapX       = 2
+	gridGapY       = 1
+)
+
+// applyGridLayout switches a base layout to the folder grid view.
+func applyGridLayout(app *TuiApp, layout RLayout) RLayout {
+	if !(app.GridView && app.Screen().Kind == "folder") {
+		return layout
+	}
+	l := layout
+	l.GridMode = true
+	l.ShowPreview = false
+	l.ListWidth = l.W
+	l.SepX, l.PreviewX, l.PreviewWidth = -1, -1, 0
+	l.TileW = gridTileW
+	l.TileImgRows = gridTileImgH
+	l.TileCaptionRows = gridCaptionH
+	l.TileGapX = gridGapX
+	l.TileBlockH = gridIndicatorH + gridTileImgH + gridCaptionH + gridGapY
+	l.GridCols = max(1, (l.W+gridGapX)/(gridTileW+gridGapX))
+	gridW := l.GridCols*gridTileW + (l.GridCols-1)*gridGapX
+	l.GridX0 = max(0, (l.W-gridW)/2)
+	l.GridY0 = l.ListTop
+	l.GridRowsVis = max(1, (l.ListHeight+gridGapY)/l.TileBlockH)
+	return l
+}
+
 func tuiGraphicsMode() string {
 	if g := os.Getenv("WJ_GRAPHICS"); g == "kitty" || g == "blocks" || g == "none" {
 		return g
@@ -73,6 +116,13 @@ func tuiGraphicsMode() string {
 	return "blocks"
 }
 
+type gridKittyPlacement struct {
+	key        string
+	thumb      string
+	x, y       int
+	cols, rows int
+}
+
 type TuiRenderer struct {
 	scr              tcell.Screen
 	theme            Theme
@@ -80,8 +130,11 @@ type TuiRenderer struct {
 	layout           RLayout
 	kittyKey         string
 	kittyID          int
+	gridKitty        map[int]gridKittyPlacement
 	blocksKey        string
 	blocksImg        image.Image
+	blocksCache      map[string]image.Image
+	folderPreview    map[string]string
 	lastPreviewFile  string
 	lastPreviewReady bool
 	onReady          func()
@@ -93,24 +146,40 @@ func newTuiRenderer(scr tcell.Screen, theme Theme) *TuiRenderer {
 	return &TuiRenderer{
 		scr: scr, theme: theme, graphics: tuiGraphicsMode(),
 		layout: tuiLayout(1, 24, 80, true), lastPreviewFile: "\x00",
+		gridKitty: map[int]gridKittyPlacement{},
 	}
 }
 
 func (r *TuiRenderer) resetAfterSuspend() {
-	r.kittyKey = ""
-	r.kittyID = 0
+	r.closeKitty()
 	r.blocksKey = ""
 	r.blocksImg = nil
+	r.blocksCache = nil
+	r.folderPreview = nil
 	r.lastPreviewFile = "\x00"
 	r.lastPreviewReady = false
 }
 
-func (r *TuiRenderer) closeKitty() {
+func (r *TuiRenderer) clearGridKitty() {
+	for id := range r.gridKitty {
+		_, _ = os.Stdout.WriteString(kittyDeleteSequence(id))
+	}
+	r.gridKitty = map[int]gridKittyPlacement{}
+}
+
+func (r *TuiRenderer) closePreviewKitty() {
 	if r.kittyID != 0 {
 		_, _ = os.Stdout.WriteString(kittyDeleteSequence(r.kittyID))
 		r.kittyID = 0
 	}
 	r.kittyKey = ""
+}
+
+func (r *TuiRenderer) closeKitty() {
+	r.closePreviewKitty()
+	if len(r.gridKitty) > 0 {
+		r.clearGridKitty()
+	}
 }
 
 func (r *TuiRenderer) style(fgRole, bgRole string, bold, underline bool) tcell.Style {
@@ -151,6 +220,9 @@ func (r *TuiRenderer) drawText(x, y int, text string, width int, st tcell.Style)
 }
 
 func (r *TuiRenderer) needsRedraw(app *TuiApp) bool {
+	if app.GridView && app.Screen().Kind == "folder" {
+		return false
+	}
 	row := app.CurrentRow()
 	var target *PreviewTarget
 	if row != nil {
@@ -284,11 +356,321 @@ func hexToUint64(h string) uint64 {
 	return v
 }
 
+func termHits(query, text string) map[int]bool {
+	terms := strings.Fields(strings.ToLower(query))
+	if len(terms) == 0 {
+		return nil
+	}
+	hits := map[int]bool{}
+	for _, term := range terms {
+		_, h, ok := fuzzyMatch(term, text)
+		if !ok {
+			continue
+		}
+		for k := range h {
+			hits[k] = true
+		}
+	}
+	return hits
+}
+
+func (r *TuiRenderer) folderPreviewFile(path string) string {
+	if r.folderPreview == nil {
+		r.folderPreview = map[string]string{}
+	}
+	if v, ok := r.folderPreview[path]; ok {
+		return v
+	}
+	v := firstVideoInFolder(path)
+	r.folderPreview[path] = v
+	return v
+}
+
+func (r *TuiRenderer) tileTarget(s *Screen, row *Row) (string, bool) {
+	if row.FolderPath != "" {
+		return r.folderPreviewFile(row.FolderPath), true
+	}
+	if row.Entry != nil && row.Entry.Kind == "file" && fileExists(row.Entry.Key) {
+		return row.Entry.Key, false
+	}
+	return "", false
+}
+
+func (r *TuiRenderer) fittedBlocks(thumb string, cols, rows int) (image.Image, bool) {
+	key := fmt.Sprintf("%s|%d|%d", thumb, cols, rows)
+	if r.blocksCache != nil {
+		if img, ok := r.blocksCache[key]; ok {
+			return img, true
+		}
+	}
+	img, ok := fitImage(thumb, cols, rows, 1)
+	if !ok {
+		return nil, false
+	}
+	if r.blocksCache == nil {
+		r.blocksCache = map[string]image.Image{}
+	}
+	if len(r.blocksCache) > 400 {
+		r.blocksCache = map[string]image.Image{}
+	}
+	r.blocksCache[key] = img
+	return img, true
+}
+
+func (r *TuiRenderer) drawBlocksAt(img image.Image, x0, y0, cols, rows int) {
+	bounds := img.Bounds()
+	for ri := 0; ri < rows; ri++ {
+		for ci := 0; ci < cols; ci++ {
+			if ci >= bounds.Dx() || ri*2+1 >= bounds.Dy() {
+				continue
+			}
+			top := color.RGBAModel.Convert(img.At(bounds.Min.X+ci, bounds.Min.Y+ri*2)).(color.RGBA)
+			bottom := color.RGBAModel.Convert(img.At(bounds.Min.X+ci, bounds.Min.Y+ri*2+1)).(color.RGBA)
+			st := tcell.StyleDefault.
+				Foreground(tcell.NewRGBColor(int32(top.R), int32(top.G), int32(top.B))).
+				Background(tcell.NewRGBColor(int32(bottom.R), int32(bottom.G), int32(bottom.B)))
+			r.scr.SetContent(x0+ci, y0+ri, '▀', nil, st)
+		}
+	}
+}
+
+func (r *TuiRenderer) drawTilePlaceholder(tx, iy, width, rows int, text, fgRole string, selected bool) {
+	display := truncateCells(text, max(1, width-2))
+	xx := tx + max(0, (width-textCells(display))/2)
+	yy := iy + rows/2
+	bgRole := "bg"
+	if selected {
+		bgRole = "selected_bg"
+	}
+	r.drawText(xx, yy, display, width, r.style(fgRole, bgRole, false, false))
+}
+
+func (r *TuiRenderer) drawCaptionLine(x, y, width int, text, baseRole, bgRole string, selected bool, query string) {
+	fillRole := "fg"
+	if selected {
+		fillRole = "selected_fg"
+	}
+	fillStyle := r.style(fillRole, bgRole, false, false)
+	for i := 0; i < width; i++ {
+		r.scr.SetContent(x+i, y, ' ', nil, fillStyle)
+	}
+	if text == "" {
+		return
+	}
+	full := sanitize(text)
+	display := truncateCells(full, width)
+	hits := termHits(query, full)
+	col := 0
+	for i, ch := range []rune(display) {
+		w := runewidth.RuneWidth(ch)
+		if w == 0 {
+			continue
+		}
+		if col+w > width {
+			break
+		}
+		role := baseRole
+		if selected {
+			role = "selected_fg"
+		}
+		hit := hits != nil && hits[i]
+		st := r.style(role, bgRole, hit, hit)
+		r.scr.SetContent(x+col, y, ch, nil, st)
+		col += w
+	}
+}
+
+func gridKittyID(key string) int {
+	sum := sha1.Sum([]byte("grid|" + key))
+	return int(hexToUint64(hex.EncodeToString(sum[:]))%2000000000) + 1
+}
+
+func (r *TuiRenderer) drawGrid(app *TuiApp, s *Screen, layout RLayout) {
+	cols := max(1, layout.GridCols)
+	rowsVis := max(1, layout.GridRowsVis)
+	if len(s.Rows) == 0 {
+		r.drawText(layout.GridX0, layout.ListTop, emptyScreenMessage(s), max(1, layout.W-layout.GridX0), r.style("muted", "bg", false, false))
+		return
+	}
+	totalRows := (len(s.Rows) + cols - 1) / cols
+	curRow := s.Cursor / cols
+	if curRow < s.GridTop {
+		s.GridTop = curRow
+	}
+	if curRow >= s.GridTop+rowsVis {
+		s.GridTop = curRow - rowsVis + 1
+	}
+	maxTop := max(0, totalRows-rowsVis)
+	if s.GridTop > maxTop {
+		s.GridTop = maxTop
+	}
+	if s.GridTop < 0 {
+		s.GridTop = 0
+	}
+	for rr := 0; rr < rowsVis; rr++ {
+		for cc := 0; cc < cols; cc++ {
+			idx := (s.GridTop+rr)*cols + cc
+			if idx >= len(s.Rows) {
+				break
+			}
+			row := &s.Rows[idx]
+			tx := layout.GridX0 + cc*(layout.TileW+layout.TileGapX)
+			ty := layout.GridY0 + rr*layout.TileBlockH
+			r.drawTile(app, s, row, idx == s.Cursor, tx, ty, layout)
+		}
+	}
+}
+
+func (r *TuiRenderer) drawTile(app *TuiApp, s *Screen, row *Row, selected bool, tx, ty int, layout RLayout) {
+	bgRole := "bg"
+	if selected {
+		bgRole = "selected_bg"
+	}
+	indicatorStyle := r.style("fg", bgRole, false, false)
+	for i := 0; i < layout.TileW; i++ {
+		r.scr.SetContent(tx+i, ty, ' ', nil, indicatorStyle)
+	}
+	imgY := ty + gridIndicatorH
+	filePath, isFolder := r.tileTarget(s, row)
+	thumb := ""
+	if filePath != "" {
+		thumb = requestThumbnail(filePath, r.onReady)
+	}
+	switch {
+	case thumb != "" && r.graphics == "blocks":
+		if img, ok := r.fittedBlocks(thumb, layout.TileW, layout.TileImgRows); ok {
+			r.drawBlocksAt(img, tx, imgY, layout.TileW, layout.TileImgRows)
+		}
+	case thumb != "" && r.graphics == "kitty":
+		// Rendered after tcell Show by updateGridKitty.
+	case thumb != "" && r.graphics == "none":
+		r.drawTilePlaceholder(tx, imgY, layout.TileW, layout.TileImgRows, "preview off", "muted", selected)
+	case filePath != "":
+		r.drawTilePlaceholder(tx, imgY, layout.TileW, layout.TileImgRows, "loading…", "muted", selected)
+	case isFolder:
+		r.drawTilePlaceholder(tx, imgY, layout.TileW, layout.TileImgRows, "📁", "accent", selected)
+	case row.Entry != nil && row.Entry.Missing:
+		r.drawTilePlaceholder(tx, imgY, layout.TileW, layout.TileImgRows, "missing", "error", selected)
+	default:
+		r.drawTilePlaceholder(tx, imgY, layout.TileW, layout.TileImgRows, "no preview", "muted", selected)
+	}
+	capY := imgY + layout.TileImgRows
+	name := ""
+	nameRole := "fg"
+	status := ""
+	statusRoleName := "muted"
+	if row.FolderPath != "" {
+		name = filepath.Base(row.FolderPath)
+		nameRole = "accent"
+		status = "folder"
+		statusRoleName = "accent"
+	} else if row.Entry != nil {
+		name = row.Entry.Name
+		status = entryStatusPlain(row.Entry)
+		statusRoleName = statusRole(row.Entry)
+	}
+	r.drawCaptionLine(tx, capY, layout.TileW, name, nameRole, bgRole, selected, s.Query)
+	r.drawCaptionLine(tx, capY+1, layout.TileW, status, statusRoleName, bgRole, selected, "")
+	r.drawCaptionLine(tx, capY+2, layout.TileW, row.RelDir, "muted", bgRole, selected, s.Query)
+}
+
+func (r *TuiRenderer) updateGridKitty(app *TuiApp, s *Screen, layout RLayout) {
+	if r.graphics != "kitty" {
+		if len(r.gridKitty) > 0 {
+			r.clearGridKitty()
+		}
+		return
+	}
+	desired := map[int]gridKittyPlacement{}
+	cols := max(1, layout.GridCols)
+	rowsVis := max(1, layout.GridRowsVis)
+	for rr := 0; rr < rowsVis; rr++ {
+		for cc := 0; cc < cols; cc++ {
+			idx := (s.GridTop+rr)*cols + cc
+			if idx >= len(s.Rows) {
+				break
+			}
+			row := &s.Rows[idx]
+			filePath, _ := r.tileTarget(s, row)
+			if filePath == "" {
+				continue
+			}
+			thumb := requestThumbnail(filePath, r.onReady)
+			if thumb == "" {
+				continue
+			}
+			key := fmt.Sprintf("%s|%d|%d", thumb, layout.TileW, layout.TileImgRows)
+			id := gridKittyID(key)
+			tx := layout.GridX0 + cc*(layout.TileW+layout.TileGapX)
+			ty := layout.GridY0 + rr*layout.TileBlockH + gridIndicatorH
+			desired[id] = gridKittyPlacement{key: key, thumb: thumb, x: tx, y: ty, cols: layout.TileW, rows: layout.TileImgRows}
+		}
+	}
+	for id, existing := range r.gridKitty {
+		d, ok := desired[id]
+		if !ok || d != existing {
+			_, _ = os.Stdout.WriteString(kittyDeleteSequence(id))
+			delete(r.gridKitty, id)
+		}
+	}
+	for id, p := range desired {
+		if _, exists := r.gridKitty[id]; exists {
+			continue
+		}
+		img, ok := fitImage(p.thumb, p.cols, p.rows, kittyPixelScale)
+		if !ok {
+			continue
+		}
+		seq := kittyTransmitSequence(imagePNGBytes(img), id, p.cols, p.rows, p.y, p.x)
+		if _, err := os.Stdout.WriteString(seq); err == nil {
+			r.gridKitty[id] = p
+		}
+	}
+}
+
+func emptyScreenMessage(s *Screen) string {
+	if s.Kind == "folder" && s.Scanning && strings.TrimSpace(s.Query) != "" {
+		return "scanning folders…"
+	}
+	if strings.TrimSpace(s.Query) != "" {
+		return fmt.Sprintf("no matches for “%s”", s.Query)
+	}
+	switch s.Kind {
+	case "dirs":
+		return "no folders yet — play something in mpv or pin one with 'wj pin <dir>'"
+	case "files":
+		return "nothing recorded yet — play something in mpv first"
+	default:
+		return fmt.Sprintf("no videos or history in %s", shorten(s.Root))
+	}
+}
+
+func (r *TuiRenderer) drawFooter(app *TuiApp, layout RLayout) {
+	footer := app.Message
+	footerStyle := r.style("accent", "bg", true, false)
+	if footer == "" {
+		if layout.GridMode {
+			footer = "↑↓←→ move · enter open · esc back · alt-g list · alt-d folders · ctrl-c quit"
+		} else {
+			footer = "↑↓ move · enter play · ←/esc back · alt-p pin · alt-f fav · alt-d folders · alt-g grid · alt-t preview · ctrl-c quit"
+		}
+		footerStyle = r.style("muted", "bg", false, false)
+	}
+	r.drawText(0, layout.H-1, footer, layout.W, footerStyle)
+}
+
 func (r *TuiRenderer) Draw(app *TuiApp) {
 	scr := r.scr
 	width, height := scr.Size()
 	layout := tuiLayout(len(app.Stack), height, width, app.PreviewOn)
+	layout = applyGridLayout(app, layout)
 	r.layout = layout
+	if !layout.GridMode && len(r.gridKitty) > 0 {
+		r.clearGridKitty()
+	}
+	if layout.GridMode && r.kittyID != 0 {
+		r.closePreviewKitty()
+	}
 	base := r.style("fg", "bg", false, false)
 	scr.SetStyle(base)
 	scr.Clear()
@@ -333,24 +715,19 @@ func (r *TuiRenderer) Draw(app *TuiApp) {
 	if countText != "" {
 		r.drawText(max(2, width-len(countText)-1), 1, countText, len(countText), r.style("muted", "bg", false, false))
 	}
+	if layout.GridMode {
+		r.drawGrid(app, s, layout)
+		r.drawFooter(app, layout)
+		scr.Show()
+		r.updateGridKitty(app, s, layout)
+		return
+	}
 	// List
 	top := layout.ListTop
 	listHeight := layout.ListHeight
 	listWidth := layout.ListWidth
 	if len(s.Rows) == 0 {
-		var empty string
-		if s.Kind == "folder" && s.Scanning && strings.TrimSpace(s.Query) != "" {
-			empty = "scanning folders…"
-		} else if strings.TrimSpace(s.Query) != "" {
-			empty = fmt.Sprintf("no matches for “%s”", s.Query)
-		} else if s.Kind == "dirs" {
-			empty = "no folders yet — play something in mpv or pin one with 'wj pin <dir>'"
-		} else if s.Kind == "files" {
-			empty = "nothing recorded yet — play something in mpv first"
-		} else {
-			empty = fmt.Sprintf("no videos or history in %s", shorten(s.Root))
-		}
-		r.drawText(0, top, empty, listWidth, r.style("muted", "bg", false, false))
+		r.drawText(0, top, emptyScreenMessage(s), listWidth, r.style("muted", "bg", false, false))
 	} else {
 		if s.Cursor < s.Offset {
 			s.Offset = s.Cursor
@@ -416,13 +793,7 @@ func (r *TuiRenderer) Draw(app *TuiApp) {
 			r.drawText(layout.PreviewX, top+1, "preview image off", layout.PreviewWidth, r.style("muted", "bg", false, false))
 		}
 	}
-	footer := app.Message
-	footerStyle := r.style("accent", "bg", true, false)
-	if footer == "" {
-		footer = "↑↓ move · enter play · ←/esc back · alt-p pin · alt-f fav · alt-d folders · alt-t preview · ctrl-c quit"
-		footerStyle = r.style("muted", "bg", false, false)
-	}
-	r.drawText(0, height-1, footer, width, footerStyle)
+	r.drawFooter(app, layout)
 	scr.Show()
 	if layout.ShowPreview && thumbPath != "" && filePath != "" && r.graphics == "kitty" {
 		r.drawKitty(thumbPath, filePath, layout)
@@ -434,17 +805,52 @@ func (r *TuiRenderer) Draw(app *TuiApp) {
 // HandleMouse processes a tcell mouse event. It returns an entry to play when
 // a double-click lands on a row.
 func (r *TuiRenderer) HandleMouse(app *TuiApp, mx, my int, buttons tcell.ButtonMask, mods tcell.ModMask) (*Entry, bool) {
+	wheelStep := 3
+	if r.layout.GridMode {
+		wheelStep = max(1, r.layout.GridCols)
+	}
 	if buttons&tcell.WheelUp != 0 {
-		app.Move(-3)
+		app.Move(-wheelStep)
 		return nil, false
 	}
 	if buttons&tcell.WheelDown != 0 {
-		app.Move(3)
+		app.Move(wheelStep)
 		return nil, false
 	}
 	if buttons&tcell.Button1 != 0 {
 		if my == 0 && mx >= r.layout.BackX0 && mx <= r.layout.BackX1 {
 			app.GoBack()
+			return nil, false
+		}
+		if r.layout.GridMode {
+			s := app.Screen()
+			top := r.layout.GridY0
+			localY := my - top
+			if localY >= 0 && my < top+r.layout.ListHeight {
+				rowIdx := localY / r.layout.TileBlockH
+				withinY := localY % r.layout.TileBlockH
+				// The last row of each tile block is spacing.
+				if rowIdx < r.layout.GridRowsVis && withinY < r.layout.TileBlockH-1 {
+					localX := mx - r.layout.GridX0
+					if localX >= 0 {
+						colIdx := localX / (r.layout.TileW + r.layout.TileGapX)
+						withinX := localX % (r.layout.TileW + r.layout.TileGapX)
+						if withinX < r.layout.TileW && colIdx < r.layout.GridCols {
+							index := (s.GridTop+rowIdx)*r.layout.GridCols + colIdx
+							if index >= 0 && index < len(s.Rows) {
+								s.Cursor = index
+								now := time.Now()
+								if r.lastClickRow == index && now.Sub(r.lastClickTime) < 400*time.Millisecond {
+									r.lastClickRow = -1
+									return app.Activate()
+								}
+								r.lastClickTime = now
+								r.lastClickRow = index
+							}
+						}
+					}
+				}
+			}
 			return nil, false
 		}
 		top := r.layout.ListTop

@@ -18,6 +18,7 @@ type Screen struct {
 	DefaultCursor int
 	Index         *FolderIndex
 	Scanning      bool
+	GridTop       int
 }
 
 type TuiApp struct {
@@ -27,6 +28,7 @@ type TuiApp struct {
 	Message     string
 	PreviewOn   bool
 	ShowFolders bool
+	GridView    bool
 	ListWidth   int
 	onChange    func()
 }
@@ -201,6 +203,20 @@ func (a *TuiApp) SetListWidth(width int) {
 	if width > 0 && width != a.ListWidth {
 		a.ListWidth = width
 		a.load(a.Screen(), false, false)
+	}
+}
+
+func (a *TuiApp) ToggleGrid() {
+	s := a.Screen()
+	if s.Kind != "folder" {
+		return
+	}
+	a.GridView = !a.GridView
+	s.GridTop = 0
+	if a.GridView {
+		a.Message = "grid: on"
+	} else {
+		a.Message = "grid: off"
 	}
 }
 

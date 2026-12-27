@@ -13,23 +13,52 @@ func handleTuiKey(app *TuiApp, r *TuiRenderer, ev *tcell.EventKey) (*Entry, bool
 	app.Message = ""
 	key := ev.Key()
 	mods := ev.Modifiers()
+	grid := app.GridView && app.Screen().Kind == "folder"
+	cols := max(1, r.layout.GridCols)
+	rowsVis := max(1, r.layout.GridRowsVis)
 	switch key {
 	case tcell.KeyEnter:
 		return app.Activate()
 	case tcell.KeyUp:
-		app.Move(-1)
+		if grid {
+			app.Move(-cols)
+		} else {
+			app.Move(-1)
+		}
 	case tcell.KeyDown:
-		app.Move(1)
+		if grid {
+			app.Move(cols)
+		} else {
+			app.Move(1)
+		}
+	case tcell.KeyLeft:
+		if grid {
+			app.Move(-1)
+		} else {
+			app.GoBack()
+		}
+	case tcell.KeyRight:
+		if grid {
+			app.Move(1)
+		}
+	case tcell.KeyEsc:
+		app.GoBack()
 	case tcell.KeyPgUp:
-		app.Page(-1, max(1, r.layout.ListHeight-1))
+		if grid {
+			app.Move(-cols * rowsVis)
+		} else {
+			app.Page(-1, max(1, r.layout.ListHeight-1))
+		}
 	case tcell.KeyPgDn:
-		app.Page(1, max(1, r.layout.ListHeight-1))
+		if grid {
+			app.Move(cols * rowsVis)
+		} else {
+			app.Page(1, max(1, r.layout.ListHeight-1))
+		}
 	case tcell.KeyHome:
 		app.First()
 	case tcell.KeyEnd:
 		app.Last()
-	case tcell.KeyLeft, tcell.KeyEsc:
-		app.GoBack()
 	case tcell.KeyBackspace, tcell.KeyBackspace2:
 		app.BackspaceQuery()
 	case tcell.KeyCtrlU:
@@ -52,6 +81,8 @@ func handleTuiKey(app *TuiApp, r *TuiRenderer, ev *tcell.EventKey) (*Entry, bool
 				app.TogglePreview()
 			case 'd':
 				app.ToggleFolders()
+			case 'g':
+				app.ToggleGrid()
 			}
 		} else if unicode.IsPrint(ev.Rune()) {
 			app.AppendQuery(string(ev.Rune()))

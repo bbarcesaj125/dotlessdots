@@ -734,6 +734,103 @@ func folderLabels(rows []Row) []string {
 	return out
 }
 
+func TestGridViewNavigationAndMouse(t *testing.T) {
+	dir := setupEnv(t)
+	root := filepath.Join(dir, "media", "Grid")
+	for n := 1; n <= 12; n++ {
+		writeDummy(t, filepath.Join(root, fmt.Sprintf("Clip %02d.mp4", n)))
+	}
+	app := NewTuiApp(root, false)
+	app.ListWidth = 140
+	renderer := &TuiRenderer{layout: applyGridLayout(app, tuiLayout(2, 35, 140, true)), gridKitty: map[int]gridKittyPlacement{}, lastClickRow: -1}
+	// Alt-G toggles grid only in the folder screen.
+	handleTuiKey(app, renderer, tcell.NewEventKey(tcell.KeyRune, 'g', tcell.ModAlt))
+	if !app.GridView || app.Message != "grid: on" {
+		t.Fatalf("Alt-G should enable grid: view=%v msg=%q", app.GridView, app.Message)
+	}
+	layout := applyGridLayout(app, tuiLayout(len(app.Stack), 35, 140, true))
+	if !layout.GridMode || layout.ShowPreview || layout.GridCols != 7 || layout.GridRowsVis != 3 ||
+		layout.TileW != 16 || layout.TileImgRows != 5 || layout.TileBlockH != 10 {
+		t.Fatalf("grid layout wrong: %+v", layout)
+	}
+	renderer.layout = layout
+	// 2D navigation: Right/Left move by one, Down/Up by a grid row.
+	handleTuiKey(app, renderer, tcell.NewEventKey(tcell.KeyRight, 0, tcell.ModNone))
+	if app.Screen().Cursor != 1 {
+		t.Fatalf("Right should move to tile 1, got %d", app.Screen().Cursor)
+	}
+	handleTuiKey(app, renderer, tcell.NewEventKey(tcell.KeyDown, 0, tcell.ModNone))
+	if app.Screen().Cursor != 8 {
+		t.Fatalf("Down should move a row (+7), got %d", app.Screen().Cursor)
+	}
+	handleTuiKey(app, renderer, tcell.NewEventKey(tcell.KeyLeft, 0, tcell.ModNone))
+	if app.Screen().Cursor != 7 {
+		t.Fatalf("Left should move to tile 7, got %d", app.Screen().Cursor)
+	}
+	handleTuiKey(app, renderer, tcell.NewEventKey(tcell.KeyUp, 0, tcell.ModNone))
+	if app.Screen().Cursor != 0 {
+		t.Fatalf("Up should move back a row, got %d", app.Screen().Cursor)
+	}
+	if !app.Running || len(app.Stack) != 2 {
+		t.Fatal("Left arrow in grid must not go back")
+	}
+	// Esc goes back one screen in grid.
+	handleTuiKey(app, renderer, tcell.NewEventKey(tcell.KeyEsc, 0, tcell.ModNone))
+	if len(app.Stack) != 1 || app.Screen().Kind != "dirs" {
+		t.Fatalf("Esc should go back in grid, depth=%d kind=%s", len(app.Stack), app.Screen().Kind)
+	}
+	handleTuiKey(app, renderer, tcell.NewEventKey(tcell.KeyRune, 'g', tcell.ModAlt))
+	if !app.GridView || app.Message == "grid: off" {
+		t.Fatal("Alt-G on quick watch must not toggle the grid setting")
+	}
+
+	// Mouse selection and double-click play in grid.
+	app2 := NewTuiApp(root, false)
+	app2.ListWidth = 140
+	app2.ToggleGrid()
+	layout2 := applyGridLayout(app2, tuiLayout(len(app2.Stack), 35, 140, true))
+	r2 := &TuiRenderer{layout: layout2, gridKitty: map[int]gridKittyPlacement{}, lastClickRow: -1}
+	x := layout2.GridX0 + 2*(layout2.TileW+layout2.TileGapX) + 5
+	y := layout2.GridY0 + 1*layout2.TileBlockH + 3
+	if _, play := r2.HandleMouse(app2, x, y, tcell.Button1, tcell.ModNone); play || app2.Screen().Cursor != 9 {
+		t.Fatalf("click should select tile index 9, cursor=%d play=%v", app2.Screen().Cursor, play)
+	}
+	entry, play := r2.HandleMouse(app2, x, y, tcell.Button1, tcell.ModNone)
+	if !play || entry == nil || entry.Name != "Clip 10.mp4" {
+		t.Fatalf("double click should activate tile 10, got %+v play=%v", entry, play)
+	}
+	// Wheel scrolls by a grid row.
+	r2.HandleMouse(app2, 5, 5, tcell.WheelUp, tcell.ModNone)
+	if app2.Screen().Cursor != 2 {
+		t.Fatalf("wheel up should move a row up to 2, got %d", app2.Screen().Cursor)
+	}
+	// Back button still works in grid.
+	r2.HandleMouse(app2, layout2.BackX0, 0, tcell.Button1, tcell.ModNone)
+	if len(app2.Stack) != 1 || app2.Screen().Kind != "dirs" {
+		t.Fatal("back button should leave folder in grid")
+	}
+	// Folder toggle keeps working in grid (rows change; grid uses the same rows).
+	app3 := NewTuiApp(root, false)
+	app3.ToggleGrid()
+	app3.ToggleFolders()
+	if app3.ShowFolders || app3.Message != "folders: off" {
+		t.Fatal("folder toggle should work in grid")
+	}
+	// Alt-G turns grid back off; layout reverts to list/preview.
+	app4 := NewTuiApp(root, false)
+	app4.ListWidth = 140
+	r4 := &TuiRenderer{layout: applyGridLayout(app4, tuiLayout(2, 35, 140, true)), gridKitty: map[int]gridKittyPlacement{}, lastClickRow: -1}
+	handleTuiKey(app4, r4, tcell.NewEventKey(tcell.KeyRune, 'g', tcell.ModAlt))
+	handleTuiKey(app4, r4, tcell.NewEventKey(tcell.KeyRune, 'g', tcell.ModAlt))
+	if app4.GridView || app4.Message != "grid: off" {
+		t.Fatalf("second Alt-G should turn grid off: %v %q", app4.GridView, app4.Message)
+	}
+	offLayout := applyGridLayout(app4, tuiLayout(2, 35, 140, true))
+	if offLayout.GridMode || !offLayout.ShowPreview {
+		t.Fatalf("list layout should be restored: %+v", offLayout)
+	}
+}
+
 func TestLayoutAndMouse(t *testing.T) {
 	layout := tuiLayout(2, 24, 100, true)
 	if !layout.ShowPreview || layout.ListWidth < 40 || layout.ImageRows < 3 || layout.PreviewX+layout.PreviewWidth >= 100 {
