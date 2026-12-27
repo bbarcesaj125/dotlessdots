@@ -14,10 +14,12 @@ description: Use after landing a non-trivial script, configuration, or
   It hosts sensitive and system-level documentation for the whole
   machine, across all setups that live here.
   - `CHANGELOG.md` — system changelog for durable state that public Git
-    does not capture: `/etc` files, sudoers, service states, installed or
-    untracked artifacts, private data (databases, schemas, backups, Drive
-    wiring), and cross-repo interfaces. It is **not** a changelog for
-    dotlessdots feature or UI work.
+    does not capture and cannot rebuild from tracked sources: `/etc` files,
+    sudoers, service states, locally installed artifacts with no tracked
+    build, private data (databases, schemas, backups, Drive wiring), and
+    cross-repo interfaces. It is **not** a changelog for dotlessdots feature
+    or UI work, nor for build outputs reproducible from tracked dotlessdots
+    source.
   - `docs/machine-state.md` — current state of everything outside Git.
   - `docs/public-scrub.md` — the word list that public text is
     scrubbed against. Never quote it in public files.
@@ -43,7 +45,8 @@ Examples:
 | --- | --- |
 | Public script, TUI, theme, search, or config change under dotlessdots | No — dotlessdots history only |
 | Private README/docs wording updated to mirror a public change | No — the docs commit is its own history |
-| `/etc` file, sudoers rule, systemd unit state, installed or untracked binary, build/install step | Yes (+ `machine-state.md` if durable) |
+| `/etc` file, sudoers rule, systemd unit state, installed artifact not reproducible from tracked dotlessdots source | Yes (+ `machine-state.md` if durable) |
+| Compiled binary ignored by Git whose source and build command are tracked in dotlessdots (e.g. Go `wj` built to `~/.local/bin/wj`) | No — dotlessdots source, README build step, and git history cover it |
 | Private data, DB schema/migration, backup path, Drive snapshot wiring | Yes (+ `machine-state.md` if durable) |
 | Shared interface between repos (DB path, file format, hook contract) | Yes — describe the interface, reference the public commit in Notes |
 | Both repos changed for one feature | One entry for the private delta only; commit the repos separately |
@@ -73,9 +76,12 @@ Never commit a private-repo file to dotlessdots or vice versa.
 
    Prepend under the header; never rewrite old entries.
 5. If durable machine state changed (a new `/etc` file, a service
-   enablement, an installed/untracked binary that must exist), update
-   `docs/machine-state.md` in the same private commit, including the new
-   Verify command and a fresh "Last verified" date.
+   enablement, an installed artifact that must exist and cannot be rebuilt
+   from tracked repos), update `docs/machine-state.md` in the same private
+   commit, including the new Verify command and a fresh "Last verified"
+   date. Build outputs reproducible from tracked dotlessdots source and
+   documented in its README (such as a locally built `wj` binary) are not
+   machine-state entries; the README rebuild step suffices.
 6. Commit:
    - machine-priv: plain `git add` / `git commit`. A state change and its
      changelog entry go in one commit; docs-only changes get their own
