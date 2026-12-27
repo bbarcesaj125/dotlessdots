@@ -37,6 +37,12 @@ func writeDummy(t *testing.T, path string) {
 	if err := os.WriteFile(path, []byte("not really a video"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	// Create times are not deterministic across filesystems; fix the mtime so
+	// tests can rely on natural-name ties unless they set mtimes explicitly.
+	fixed := time.Unix(1_700_000_000, 0)
+	if err := os.Chtimes(path, fixed, fixed); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func setupMedia(t *testing.T, dir string) (string, string) {
@@ -717,6 +723,64 @@ func TestFolderRecursiveSearchColumnsAndToggle(t *testing.T) {
 	app.GoBack()
 	if len(app.Stack) != 1 || app.Screen().Kind != "dirs" || !app.Running {
 		t.Fatalf("back from root folder should land on quick watch: depth=%d kind=%s", len(app.Stack), app.Screen().Kind)
+	}
+}
+
+func TestDefaultSortNotStartedByMtime(t *testing.T) {
+	dir := setupEnv(t)
+	root := filepath.Join(dir, "media", "Mtime")
+	os.MkdirAll(filepath.Join(root, "Subfolder"), 0o755)
+	names := []string{"A_old.mp4", "B_new.mp4", "C_mid.mp4", "openedOnly.mp4", "oldwatched.mp4", "newwatched.mp4"}
+	for _, n := range names {
+		writeDummy(t, filepath.Join(root, n))
+	}
+	setMtime := func(name string, sec int64) {
+		t.Helper()
+		p := filepath.Join(root, name)
+		tm := time.Unix(sec, 0)
+		if err := os.Chtimes(p, tm, tm); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setMtime("A_old.mp4", 1000)
+	setMtime("B_new.mp4", 4000)
+	setMtime("C_mid.mp4", 3000)
+	setMtime("openedOnly.mp4", 2000)
+	setMtime("oldwatched.mp4", 9000)
+	setMtime("newwatched.mp4", 100)
+
+	for _, key := range []string{
+		filepath.Join(root, "openedOnly.mp4"),
+		filepath.Join(root, "oldwatched.mp4"),
+		filepath.Join(root, "newwatched.mp4"),
+	} {
+		if _, err := recordOpen(key, 100, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// openedOnly has been opened (LastPlayed set) but still has status
+	// "not started"; it should sort with not-started files by mtime.
+	setEntryState(t, filepath.Join(root, "openedOnly.mp4"), 999, 0, 100, 0)
+	setEntryState(t, filepath.Join(root, "oldwatched.mp4"), 100, 40, 100, 0)
+	setEntryState(t, filepath.Join(root, "newwatched.mp4"), 500, 0, 100, 1)
+
+	app := NewTuiApp(root, false)
+	var got []string
+	for _, r := range app.Screen().Rows {
+		if r.FolderPath != "" {
+			got = append(got, "dir:"+filepath.Base(r.FolderPath))
+		} else {
+			got = append(got, r.Entry.Name)
+		}
+	}
+	want := []string{"dir:Subfolder", "newwatched.mp4", "oldwatched.mp4", "B_new.mp4", "C_mid.mp4", "openedOnly.mp4", "A_old.mp4"}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("default mtime ordering wrong:\n got %v\nwant %v", got, want)
+	}
+	// Grid view shares the same row order.
+	app.ToggleGrid()
+	if len(app.Screen().Rows) != len(want) || app.Screen().Rows[3].Key != filepath.Join(root, "B_new.mp4") {
+		t.Fatalf("grid should reuse the same default sort: %v", folderLabels(app.Screen().Rows))
 	}
 }
 

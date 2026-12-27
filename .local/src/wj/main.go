@@ -58,9 +58,10 @@ filter, alt-p pin, alt-f favorite, alt-d toggle folders, alt-g toggle grid
 view (folder screen, session-only), alt-t preview toggle, ctrl-l redraw,
 ctrl-c quit. A click on [← Back] goes back; clicking a row/tile selects it,
 double-click plays/opens it. In the folder view, empty search sorts folders
-first, then watched files by last played, then unseen files; typing searches
-subfolders recursively and matches filenames and folder paths, with folders
-shown via the 📁 icon and their subfolder in its own column. Grid view shows
+first, then watched files by last played, then not-started files by modified
+time descending (most recent first); typing searches subfolders recursively
+and matches filenames and folder paths, with folders shown via the 📁 icon
+and their subfolder in its own column. Grid view shows
 folder contents as thumbnail tiles (arrow keys move in 2D, Esc/back button
 goes back; folders follow the same alt-d toggle).
 
