@@ -488,8 +488,8 @@ phase_firewall() {
 
 # Managed by ovh-debian-bootstrap - reload with: systemctl reload nftables
 #
-# Default-deny inbound. To publish a service, extend the input chain, e.g.
-#     tcp dport { 80, 443 } accept
+# Default-deny inbound. The input chain allows the production web ports
+# (80/443 TCP and 443 UDP for HTTP/3) used by Caddy.
 
 # Recreate only this table: "flush ruleset" would also delete the table
 # fail2ban maintains, without fail2ban noticing until it next restarts.
@@ -510,6 +510,10 @@ table inet filter {
 
         tcp dport { ${SSH_ALLOW_SET} } accept
 
+        # Production web traffic (Caddy reverse proxy).
+        tcp dport { 80, 443 } accept
+        udp dport 443 accept
+
         # DHCP client. OVH assigns addresses this way; dropping the reply
         # breaks networking at the next lease renewal, hours later.
         udp dport { 68, 546 } accept
@@ -517,6 +521,12 @@ table inet filter {
 
     chain forward {
         type filter hook forward priority filter; policy drop;
+
+        # Allow Docker bridge traffic for published ports and container egress.
+        iifname "docker0" accept
+        oifname "docker0" accept
+        iifname "br-*" accept
+        oifname "br-*" accept
     }
 
     chain output {
