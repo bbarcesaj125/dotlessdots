@@ -52,10 +52,15 @@ picker modes (wj, wj files, wj <dir>):
   --picker=fzf, --fzf  terminal fzf pickers (previous behavior)
   --picker=tui          force the TUI; WJ_PICKER=tui|fzf sets the default
 
-TUI keys: up/down move, enter plays, left arrow/esc goes back (or quits on
-the first screen), type to filter, backspace edits the filter, alt-p pin,
-alt-f favorite, alt-t preview toggle, ctrl-l redraw, ctrl-c quit. A click on
-[← Back] goes back; clicking a row selects it, double-click plays.
+TUI keys: up/down move, enter plays a file or opens a folder, left arrow/esc
+goes back (or quits on the first screen), type to filter, backspace edits the
+filter, alt-p pin, alt-f favorite, alt-d toggle folders, alt-t preview
+toggle, ctrl-l redraw, ctrl-c quit. A click on [← Back] goes back; clicking
+a row selects it, double-click plays/opens it. In the folder view, empty
+search sorts folders first, then watched files by last played, then unseen
+files; typing searches subfolders recursively and matches filenames and
+folder paths, with folders shown via the 📁 icon and their subfolder in its
+own column.
 
 TUI theme: --theme=<name> (also WJ_THEME=<name>), or ` + "`theme = \"...\"`" + ` in
 ~/.config/wj/config.toml; default is "terminal" (follows terminal colors).

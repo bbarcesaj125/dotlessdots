@@ -16,18 +16,23 @@ type Screen struct {
 	Cursor        int
 	Offset        int
 	DefaultCursor int
+	Index         *FolderIndex
+	Scanning      bool
 }
 
 type TuiApp struct {
-	Stack     []*Screen
-	Running   bool
-	ExitCode  int
-	Message   string
-	PreviewOn bool
+	Stack       []*Screen
+	Running     bool
+	ExitCode    int
+	Message     string
+	PreviewOn   bool
+	ShowFolders bool
+	ListWidth   int
+	onChange    func()
 }
 
 func NewTuiApp(startDir string, filesOnly bool) *TuiApp {
-	app := &TuiApp{Running: true, PreviewOn: true}
+	app := &TuiApp{Running: true, PreviewOn: true, ShowFolders: true, ListWidth: 100}
 	if filesOnly {
 		app.Stack = append(app.Stack, &Screen{Kind: "files"})
 	} else {
@@ -63,26 +68,28 @@ func (a *TuiApp) load(s *Screen, initial, useDefault bool) {
 		prevKey = s.Rows[s.Cursor].Key
 	}
 	var allRows []Row
+	hasQuery := strings.TrimSpace(s.Query) != ""
 	switch s.Kind {
 	case "dirs":
 		s.Dirs = orderedDirs()
 		allRows = tuiDirsRows(s.Dirs)
 		s.DefaultCursor = max(0, dirsDefaultIndex(s.Dirs)-1)
+		s.Scanning = false
 	case "folder":
 		if initial {
-			touchDirPath(s.Root, 0)
+			updateDirOpened(s.Root)
 		}
-		entries, root := listDirEntries(s.Root)
-		s.Root = root
-		s.Entries = entries
-		allRows = tuiDirRows(entries)
-		s.DefaultCursor = max(0, defaultIndex(entries)-1)
+		ensureFolderIndex(s, a.notifyChange)
+		s.Scanning = hasQuery && (s.Index == nil || !s.Index.Ready())
+		candidates := a.folderCandidates(s, hasQuery)
+		allRows = buildFolderRows(candidates, a.ListWidth, hasQuery)
+		s.DefaultCursor = 0
 	default:
 		s.Entries = recentEntries()
 		allRows = tuiFileRows(s.Entries)
 		s.DefaultCursor = 0
+		s.Scanning = false
 	}
-	hasQuery := strings.TrimSpace(s.Query) != ""
 	rows := sortRowsByScore(allRows, s.Query)
 	s.Rows = rows
 	if len(rows) == 0 {
@@ -174,6 +181,43 @@ func (a *TuiApp) ClearQuery() {
 
 func (a *TuiApp) TogglePreview() { a.PreviewOn = !a.PreviewOn }
 
+func (a *TuiApp) notifyChange() {
+	if a.onChange != nil {
+		a.onChange()
+	}
+}
+
+// RefreshAsync reloads the current folder screen when its background index
+// has finished and a recursive query was waiting on it.
+func (a *TuiApp) RefreshAsync() {
+	s := a.Screen()
+	if s.Kind == "folder" && s.Scanning {
+		a.load(s, false, false)
+	}
+}
+
+// SetListWidth updates the column layout width after a resize or at startup.
+func (a *TuiApp) SetListWidth(width int) {
+	if width > 0 && width != a.ListWidth {
+		a.ListWidth = width
+		a.load(a.Screen(), false, false)
+	}
+}
+
+func (a *TuiApp) ToggleFolders() {
+	s := a.Screen()
+	if s.Kind != "folder" {
+		return
+	}
+	a.ShowFolders = !a.ShowFolders
+	if a.ShowFolders {
+		a.Message = "folders: on"
+	} else {
+		a.Message = "folders: off"
+	}
+	a.load(s, false, false)
+}
+
 func (a *TuiApp) ToggleFlag(anchor string) {
 	s := a.Screen()
 	if s.Kind != "dirs" {
@@ -209,8 +253,25 @@ func (a *TuiApp) GoBack() {
 		a.Running = false
 		return
 	}
+	popped := a.Screen()
 	a.Stack = a.Stack[:len(a.Stack)-1]
 	top := a.Screen()
+	if top.Kind == "folder" {
+		a.load(top, false, false)
+		found := -1
+		for i := range top.Rows {
+			if top.Rows[i].FolderPath == popped.Root {
+				found = i
+				break
+			}
+		}
+		if found >= 0 {
+			top.Cursor = found
+		} else if strings.TrimSpace(top.Query) == "" {
+			top.Cursor = 0
+		}
+		return
+	}
 	a.load(top, false, strings.TrimSpace(top.Query) == "")
 }
 
@@ -223,6 +284,18 @@ func (a *TuiApp) Activate() (*Entry, bool) {
 	}
 	if s.Kind == "dirs" {
 		path := row.Key
+		if info, err := os.Stat(path); err != nil || !info.IsDir() {
+			a.Message = "missing folder: " + compactDir(path)
+			return nil, false
+		}
+		folder := &Screen{Kind: "folder", Root: path}
+		a.Stack = append(a.Stack, folder)
+		a.load(folder, true, true)
+		a.Message = ""
+		return nil, false
+	}
+	if s.Kind == "folder" && row.FolderPath != "" {
+		path := row.FolderPath
 		if info, err := os.Stat(path); err != nil || !info.IsDir() {
 			a.Message = "missing folder: " + compactDir(path)
 			return nil, false
@@ -256,6 +329,15 @@ type PreviewTarget struct {
 func previewTarget(s *Screen, row *Row) *PreviewTarget {
 	if row == nil {
 		return nil
+	}
+	if s.Kind == "folder" && row.FolderPath != "" {
+		path := row.FolderPath
+		info := []string{sanitize(filepath.Base(path)), "folder"}
+		if row.RelDir != "" {
+			info = append(info, "in: "+sanitize(row.RelDir))
+		}
+		info = append(info, compactDir(path))
+		return &PreviewTarget{File: firstVideoInFolder(path), Info: info}
 	}
 	if s.Kind == "dirs" {
 		d := row.Dir

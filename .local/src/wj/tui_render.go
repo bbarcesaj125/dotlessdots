@@ -31,7 +31,7 @@ func tuiLayout(stackDepth, height, width int, previewOn bool) RLayout {
 	show := previewOn && width >= 84 && height >= 14 && l.ListHeight >= 6
 	previewWidth := 0
 	if show {
-		previewWidth = min(50, max(34, int(float64(width)*0.40)))
+		previewWidth = min(46, max(32, int(float64(width)*0.34)))
 		if width-previewWidth-2 < 40 {
 			previewWidth = width - 42
 		}
@@ -339,7 +339,9 @@ func (r *TuiRenderer) Draw(app *TuiApp) {
 	listWidth := layout.ListWidth
 	if len(s.Rows) == 0 {
 		var empty string
-		if strings.TrimSpace(s.Query) != "" {
+		if s.Kind == "folder" && s.Scanning && strings.TrimSpace(s.Query) != "" {
+			empty = "scanning folders…"
+		} else if strings.TrimSpace(s.Query) != "" {
 			empty = fmt.Sprintf("no matches for “%s”", s.Query)
 		} else if s.Kind == "dirs" {
 			empty = "no folders yet — play something in mpv or pin one with 'wj pin <dir>'"
@@ -417,7 +419,7 @@ func (r *TuiRenderer) Draw(app *TuiApp) {
 	footer := app.Message
 	footerStyle := r.style("accent", "bg", true, false)
 	if footer == "" {
-		footer = "↑↓ move · enter play · ←/esc back · alt-p pin · alt-f fav · alt-t preview · ctrl-c quit"
+		footer = "↑↓ move · enter play · ←/esc back · alt-p pin · alt-f fav · alt-d folders · alt-t preview · ctrl-c quit"
 		footerStyle = r.style("muted", "bg", false, false)
 	}
 	r.drawText(0, height-1, footer, width, footerStyle)

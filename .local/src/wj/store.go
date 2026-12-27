@@ -164,6 +164,17 @@ ON CONFLICT(path) DO UPDATE SET last_opened=excluded.last_opened,
 	return err
 }
 
+// updateDirOpened refreshes last_opened only for folders already in the
+// quick-watch list; browsing arbitrary folders must not add them.
+func updateDirOpened(directory string) {
+	db, err := openDB()
+	if err != nil {
+		return
+	}
+	defer db.Close()
+	_, _ = db.Exec(`UPDATE dirs SET last_opened=? WHERE path=?`, time.Now().Unix(), directory)
+}
+
 func touchDirPath(directory string, increment int) {
 	db, err := openDB()
 	if err != nil {

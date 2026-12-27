@@ -512,51 +512,86 @@ func fuzzyMatch(query, text string) (int, map[int]bool, bool) {
 // --- Row construction ---
 
 type Row struct {
-	Key       string
-	Text      string
-	Roles     []string
-	Search    string
-	SearchOff int
-	Entry     *Entry
-	Dir       *Dir
-	Hits      map[int]bool
-	ANSI      string // optional colored display line for fzf
+	Key        string
+	Text       string
+	Roles      []string
+	Search     string
+	SearchMap  []int // rune index in Search -> rune index in Text (-1 = separator)
+	Entry      *Entry
+	Dir        *Dir
+	FolderPath string // non-empty for folder rows in the folder screen
+	RelDir     string // parent subfolder path relative to the current root
+	Hits       map[int]bool
+	ANSI       string // optional colored display line for fzf
 }
 
 type rowPart struct {
 	text       string
 	role       string
 	searchable bool
+	searchText string // full text to match when display is truncated
 }
 
 func styledRow(key string, parts []rowPart, e *Entry, d *Dir) Row {
 	var textB strings.Builder
 	var roles []string
+	type searchSeg struct {
+		text     string
+		start    int
+		displayN int
+	}
+	var segments []searchSeg
 	offset := 0
-	search := ""
-	searchOffset := 0
 	for _, part := range parts {
 		if part.text == "" {
 			continue
 		}
-		if part.searchable && search == "" && part.text != "  " {
-			search = part.text
-			searchOffset = offset
+		if part.searchable && strings.TrimSpace(part.text) != "" {
+			searchText := part.searchText
+			if searchText == "" {
+				searchText = part.text
+			}
+			segments = append(segments, searchSeg{
+				text: searchText, start: offset,
+				displayN: utf8.RuneCountInString(part.text),
+			})
 		}
 		textB.WriteString(part.text)
-		for range part.text {
+		n := utf8.RuneCountInString(part.text)
+		for i := 0; i < n; i++ {
 			roles = append(roles, part.role)
 		}
-		offset += utf8.RuneCountInString(part.text)
+		offset += n
 	}
 	text := textB.String()
-	if search == "" {
-		search = text
-		searchOffset = 0
+	var searchB strings.Builder
+	var searchMap []int
+	if len(segments) == 0 {
+		searchB.WriteString(text)
+		n := utf8.RuneCountInString(text)
+		for i := 0; i < n; i++ {
+			searchMap = append(searchMap, i)
+		}
+	} else {
+		for si, seg := range segments {
+			if si > 0 {
+				searchB.WriteByte(0)
+				searchMap = append(searchMap, -1)
+			}
+			searchB.WriteString(seg.text)
+			n := utf8.RuneCountInString(seg.text)
+			for i := 0; i < n; i++ {
+				if i < seg.displayN {
+					searchMap = append(searchMap, seg.start+i)
+				} else {
+					searchMap = append(searchMap, -1)
+				}
+			}
+		}
 	}
 	return Row{
-		Key: key, Text: text, Roles: roles, Search: search,
-		SearchOff: searchOffset, Entry: e, Dir: d,
+		Key: key, Text: text, Roles: roles, Search: searchB.String(),
+		SearchMap: searchMap, Entry: e, Dir: d,
 	}
 }
 
@@ -596,15 +631,15 @@ func tuiDirsRows(dirs []*Dir) []Row {
 		}
 		gap := strings.Repeat(" ", max(0, width-textCells(st)))
 		row := styledRow(d.Path, []rowPart{
-			{pin, pinRole, false},
-			{star, starRole, false},
-			{"  ", "fg", false},
-			{compactDir(d.Path), "fg", true},
-			{"  ", "fg", false},
-			{st, dirStatusRole(d), false},
-			{gap, "fg", false},
-			{"  ", "fg", false},
-			{when, "muted", false},
+			{pin, pinRole, false, ""},
+			{star, starRole, false, ""},
+			{"  ", "fg", false, ""},
+			{compactDir(d.Path), "fg", true, ""},
+			{"  ", "fg", false, ""},
+			{st, dirStatusRole(d), false, ""},
+			{gap, "fg", false, ""},
+			{"  ", "fg", false, ""},
+			{when, "muted", false, ""},
 		}, nil, d)
 		rows = append(rows, row)
 	}
@@ -631,12 +666,12 @@ func tuiDirRows(entries []*Entry) []Row {
 		}
 		gap := strings.Repeat(" ", max(0, width-textCells(st)))
 		row := styledRow(e.Key, []rowPart{
-			{st, statusRole(e), false},
-			{gap, "fg", false},
-			{"  ", "fg", false},
-			{sanitize(e.Name), "fg", true},
-			{"  ", "fg", false},
-			{when, "muted", false},
+			{st, statusRole(e), false, ""},
+			{gap, "fg", false, ""},
+			{"  ", "fg", false, ""},
+			{sanitize(e.Name), "fg", true, ""},
+			{"  ", "fg", false, ""},
+			{when, "muted", false, ""},
 		}, e, nil)
 		rows = append(rows, row)
 	}
@@ -666,14 +701,14 @@ func tuiFileRows(entries []*Entry) []Row {
 		}
 		gap := strings.Repeat(" ", max(0, width-textCells(st)))
 		row := styledRow(e.Key, []rowPart{
-			{st, statusRole(e), false},
-			{gap, "fg", false},
-			{"  ", "fg", false},
-			{name, "fg", true},
-			{"  ", "fg", false},
-			{where, "muted", false},
-			{"  ", "fg", false},
-			{relTime(e.LastPlayed), "muted", false},
+			{st, statusRole(e), false, ""},
+			{gap, "fg", false, ""},
+			{"  ", "fg", false, ""},
+			{name, "fg", true, ""},
+			{"  ", "fg", false, ""},
+			{where, "muted", false, ""},
+			{"  ", "fg", false, ""},
+			{relTime(e.LastPlayed), "muted", false, ""},
 		}, e, nil)
 		rows = append(rows, row)
 	}
@@ -809,10 +844,17 @@ func sortRowsByScore(rows []Row, query string) []Row {
 			continue
 		}
 		mapped := map[int]bool{}
+		textRunes := utf8.RuneCountInString(rows[order].Text)
 		for h := range hits {
-			m := rows[order].SearchOff + h
-			if m >= 0 && m < len(rows[order].Text) {
-				mapped[m] = true
+			display := h
+			if rows[order].SearchMap != nil {
+				if h < 0 || h >= len(rows[order].SearchMap) {
+					continue
+				}
+				display = rows[order].SearchMap[h]
+			}
+			if display >= 0 && display < textRunes {
+				mapped[display] = true
 			}
 		}
 		row := rows[order]

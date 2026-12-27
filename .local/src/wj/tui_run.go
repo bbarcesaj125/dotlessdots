@@ -50,6 +50,8 @@ func handleTuiKey(app *TuiApp, r *TuiRenderer, ev *tcell.EventKey) (*Entry, bool
 				app.ToggleFlag("favorite")
 			case 't':
 				app.TogglePreview()
+			case 'd':
+				app.ToggleFolders()
 			}
 		} else if unicode.IsPrint(ev.Rune()) {
 			app.AppendQuery(string(ev.Rune()))
@@ -68,7 +70,6 @@ func tuiRun(startDir string, filesOnly bool) int {
 		fmt.Fprintln(os.Stderr, "wj: the TUI picker needs a terminal; use --picker=fzf (or WJ_PICKER=fzf) instead.")
 		return 1
 	}
-	app := NewTuiApp(startDir, filesOnly)
 	scr, err := tcell.NewScreen()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "wj: cannot start the TUI: %v\n", err)
@@ -83,6 +84,12 @@ func tuiRun(startDir string, filesOnly bool) int {
 	renderer := newTuiRenderer(scr, theme)
 	renderer.onReady = func() {
 		_ = scr.PostEvent(tcell.NewEventInterrupt(nil))
+	}
+	app := NewTuiApp(startDir, filesOnly)
+	app.onChange = renderer.onReady
+	{
+		w, h := scr.Size()
+		app.SetListWidth(tuiLayout(len(app.Stack), h, w, app.PreviewOn).ListWidth)
 	}
 	playEntry := func(entry *Entry) {
 		renderer.closeKitty()
@@ -118,8 +125,13 @@ func tuiRun(startDir string, filesOnly bool) int {
 			renderer.closeKitty()
 			renderer.resetAfterSuspend()
 			scr.Sync()
+			w, h := scr.Size()
+			app.SetListWidth(tuiLayout(len(app.Stack), h, w, app.PreviewOn).ListWidth)
 		case *tcell.EventInterrupt:
-			// Thumbnail became ready or redraw requested.
+			// Thumbnail or folder index became ready.
+			if app.Screen().Scanning {
+				app.RefreshAsync()
+			}
 		case *tcell.EventKey:
 			entry, play := handleTuiKey(app, renderer, ev)
 			if play && entry != nil {

@@ -50,6 +50,24 @@ func setupMedia(t *testing.T, dir string) (string, string) {
 	return a, b
 }
 
+func waitFolderIndex(t *testing.T, app *TuiApp) {
+	t.Helper()
+	s := app.Screen()
+	if s.Kind != "folder" || s.Index == nil {
+		return
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for !s.Index.Ready() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !s.Index.Ready() {
+		t.Fatal("folder index did not become ready")
+	}
+	if s.Scanning {
+		app.RefreshAsync()
+	}
+}
+
 func byKey(rows []Row, key string) *Row {
 	for i := range rows {
 		if rows[i].Key == key {
@@ -349,11 +367,12 @@ func TestTuiAppFlow(t *testing.T) {
 		t.Fatalf("Enter should open folder without playing")
 	}
 	folder := app.Screen()
+	waitFolderIndex(t, app)
 	if len(folder.Rows) != 3 || folder.Rows[0].Entry.Name != "Show S01E01.mp4" || folder.Rows[2].Entry.Name != "Show S01E03.mp4" {
 		t.Fatalf("folder rows wrong: %v", keysOf(folder.Rows))
 	}
 	if folder.Cursor != 0 {
-		t.Fatalf("folder cursor should be on E01 in-progress, got %d", folder.Cursor)
+		t.Fatalf("folder cursor should be at the top (last opened E01), got %d", folder.Cursor)
 	}
 	app.AppendQuery("started")
 	if len(app.Screen().Rows) != 0 {
@@ -389,8 +408,10 @@ func TestTuiAppFlow(t *testing.T) {
 		t.Fatal(err)
 	}
 	app.AfterMpv()
-	if app.Screen().Cursor != 1 || app.Screen().Rows[1].Key != e2 {
-		t.Fatalf("after mpv cursor should advance to E02: cursor=%d rows=%v", app.Screen().Cursor, keysOf(app.Screen().Rows))
+	// Empty query now sorts watched files by last played desc: E01 is newest
+	// and stays at the top, with the cursor on the top row.
+	if app.Screen().Cursor != 0 || app.Screen().Rows[0].Key != e1 || app.Screen().Rows[1].Key != e2 {
+		t.Fatalf("after mpv top row/cursor should be the last-played E01: cursor=%d rows=%v", app.Screen().Cursor, keysOf(app.Screen().Rows))
 	}
 	if !strings.Contains(app.Screen().Rows[0].Text, "✓ finished") {
 		t.Fatalf("E01 should show finished: %q", app.Screen().Rows[0].Text)
@@ -410,7 +431,7 @@ func TestTuiAppFlow(t *testing.T) {
 	}
 	// Start directly in a folder; back lands on quick watch.
 	app2 := NewTuiApp(a, false)
-	if len(app2.Stack) != 2 || app2.Screen().Kind != "folder" || app2.Screen().Cursor != 1 {
+	if len(app2.Stack) != 2 || app2.Screen().Kind != "folder" || app2.Screen().Cursor != 0 {
 		t.Fatalf("start_dir stack wrong: depth=%d cursor=%d", len(app2.Stack), app2.Screen().Cursor)
 	}
 	app2.GoBack()
@@ -473,6 +494,242 @@ func keysOf(rows []Row) []string {
 	out := make([]string, len(rows))
 	for i, r := range rows {
 		out[i] = r.Key
+	}
+	return out
+}
+
+func setEntryState(t *testing.T, key string, lastPlayed int64, position, duration float64, completed int) {
+	t.Helper()
+	db, err := openDB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`UPDATE entries SET last_played=?, position=?, duration=?, completed=? WHERE key=?`,
+		lastPlayed, position, duration, completed, key); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestFolderRecursiveSearchColumnsAndToggle(t *testing.T) {
+	dir := setupEnv(t)
+	root := filepath.Join(dir, "media", "Library")
+	writeDummy(t, filepath.Join(root, "Show S01E01.mp4"))
+	writeDummy(t, filepath.Join(root, "Show S01E02.mp4"))
+	writeDummy(t, filepath.Join(root, "Show S01E03.mp4"))
+	writeDummy(t, filepath.Join(root, "Show S01E10.mp4"))
+	writeDummy(t, filepath.Join(root, "notes.txt"))
+	s2 := filepath.Join(root, "Season 2")
+	s201 := filepath.Join(s2, "Show S02E01.mp4")
+	writeDummy(t, s201)
+	writeDummy(t, filepath.Join(s2, "Show S02E02.mp4"))
+	bonus := filepath.Join(s2, "Extras", "Bonus Clip.mp4")
+	writeDummy(t, bonus)
+	longName := "[Group] A Very Long Release Name With Many Prefix Words Before The Actual Needle S02E03.mkv"
+	writeDummy(t, filepath.Join(s2, "Extras", longName))
+	trailer := filepath.Join(root, "Extras", "trailer.mp4")
+	writeDummy(t, trailer)
+	writeDummy(t, filepath.Join(root, ".hidden", "zebra-unique.mp4"))
+
+	e1 := filepath.Join(root, "Show S01E01.mp4")
+	e2 := filepath.Join(root, "Show S01E02.mp4")
+	for _, key := range []string{e1, e2, s201} {
+		if _, err := recordOpen(key, 100, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setEntryState(t, e1, 100, 30, 100, 0)
+	setEntryState(t, e2, 300, 0, 100, 1)
+	setEntryState(t, s201, 200, 10, 100, 0)
+
+	app := NewTuiApp(root, false)
+	app.ListWidth = 90
+	s := app.Screen()
+	waitFolderIndex(t, app)
+	// Default (empty query): folders natural, then watched files by last
+	// played desc, then unwatched files natural.
+	wantDefault := []string{"Extras", "Season 2", "Show S01E02.mp4", "Show S01E01.mp4", "Show S01E03.mp4", "Show S01E10.mp4"}
+	var gotDefault []string
+	for _, r := range s.Rows {
+		if r.FolderPath != "" {
+			gotDefault = append(gotDefault, filepath.Base(r.FolderPath))
+		} else {
+			gotDefault = append(gotDefault, r.Entry.Name)
+		}
+	}
+	if strings.Join(gotDefault, "|") != strings.Join(wantDefault, "|") {
+		t.Fatalf("default order wrong:\n got %v\nwant %v", gotDefault, wantDefault)
+	}
+	if s.Cursor != 0 {
+		t.Fatalf("cursor should start at top row, got %d", s.Cursor)
+	}
+	if s.Rows[0].FolderPath == "" || s.Rows[0].Roles[0] != "accent" || !strings.Contains(s.Rows[0].Text, "📁 folder") {
+		t.Fatalf("folder row should be marked with icon/accent: %q roles=%v", s.Rows[0].Text, s.Rows[0].Roles)
+	}
+	if strings.Contains(strings.Join(gotDefault, "|"), ".hidden") || strings.Contains(strings.Join(gotDefault, "|"), "notes.txt") {
+		t.Fatal("hidden dir or non-video file leaked into default rows")
+	}
+	pt := previewTarget(s, &s.Rows[0])
+	if pt == nil || pt.File != trailer || len(pt.Info) < 2 || pt.Info[1] != "folder" {
+		t.Fatalf("folder preview wrong: %+v", pt)
+	}
+	ptS2 := previewTarget(s, &s.Rows[1])
+	if ptS2 == nil || ptS2.File != s201 {
+		t.Fatalf("Season 2 preview should use its first direct video, got %+v", ptS2)
+	}
+
+	// Toggle folders out of the default view.
+	app.ToggleFolders()
+	if app.ShowFolders || app.Message != "folders: off" {
+		t.Fatalf("folders toggle off failed: %v %q", app.ShowFolders, app.Message)
+	}
+	for _, r := range app.Screen().Rows {
+		if r.FolderPath != "" {
+			t.Fatalf("folder row present after toggling off: %s", r.Text)
+		}
+	}
+	if len(app.Screen().Rows) != 4 {
+		t.Fatalf("expected 4 direct files with folders off, got %d", len(app.Screen().Rows))
+	}
+	app.ToggleFolders()
+	if !app.ShowFolders || app.Message != "folders: on" {
+		t.Fatalf("folders toggle on failed")
+	}
+
+	// Recursive search: each term may match filename and/or subfolder path.
+	app.AppendQuery("season 2")
+	rows := app.Screen().Rows
+	if len(rows) == 0 || rows[0].FolderPath != s2 {
+		t.Fatalf("folder Season 2 should rank first for 'season 2': first=%+v", rows[0].Text)
+	}
+	var fileS201, fileNeedle *Row
+	for i := range rows {
+		switch rows[i].Key {
+		case s201:
+			fileS201 = &rows[i]
+		default:
+			if strings.Contains(rows[i].Key, "Needle") {
+				fileNeedle = &rows[i]
+			}
+		}
+	}
+	if fileS201 == nil || fileS201.RelDir != "Season 2" || !strings.Contains(fileS201.Text, "Season 2") {
+		t.Fatalf("nested file missing subfolder column: %+v", fileS201)
+	}
+	subIdx := strings.Index(fileS201.Text, "Season 2")
+	subRune := utf8.RuneCountInString(fileS201.Text[:subIdx])
+	if !fileS201.Hits[subRune] {
+		t.Fatalf("query hit should highlight subfolder column: hits=%v start=%d text=%q", fileS201.Hits, subRune, fileS201.Text)
+	}
+	if fileNeedle == nil {
+		t.Fatal("long nested filename should match via filename search even when truncated")
+	}
+
+	app.ClearQuery()
+	app.AppendQuery("bonus")
+	rows = app.Screen().Rows
+	if len(rows) != 1 || rows[0].Key != bonus || rows[0].RelDir != "Season 2/Extras" ||
+		!strings.Contains(rows[0].Text, "Season 2/Extras") {
+		t.Fatalf("nested bonus search/subfolder column wrong: %+v", rows)
+	}
+	bonusIdx := strings.Index(rows[0].Text, "Bonus")
+	bonusRune := utf8.RuneCountInString(rows[0].Text[:bonusIdx])
+	if !rows[0].Hits[bonusRune] {
+		t.Fatalf("filename hit not mapped for bonus row: %v text=%q", rows[0].Hits, rows[0].Text)
+	}
+
+	app.ClearQuery()
+	app.AppendQuery("season 2 s02e01")
+	rows = app.Screen().Rows
+	if len(rows) != 1 || rows[0].Key != s201 {
+		t.Fatalf("terms should AND across subfolder and filename: %+v", rows)
+	}
+
+	app.ClearQuery()
+	app.AppendQuery("zebra")
+	if len(app.Screen().Rows) != 0 {
+		t.Fatalf("files in hidden dirs must not be indexed: %v", keysOf(app.Screen().Rows))
+	}
+
+	// Toggle folders off during search keeps file results reachable via path.
+	app.ClearQuery()
+	app.AppendQuery("season 2")
+	if len(app.Screen().Rows) == 0 || app.Screen().Rows[0].FolderPath != s2 {
+		t.Fatal("folder row should be present before toggling off")
+	}
+	app.ToggleFolders()
+	for _, r := range app.Screen().Rows {
+		if r.FolderPath != "" {
+			t.Fatalf("folder row returned while folders are off: %s", r.Text)
+		}
+	}
+	if len(app.Screen().Rows) == 0 {
+		t.Fatal("files under Season 2 should still match via subfolder path with folders off")
+	}
+	app.ToggleFolders()
+
+	// Clicking/activating a folder result pushes into it; back returns to the
+	// same search and selects that folder again.
+	app.ClearQuery()
+	app.AppendQuery("season 2")
+	rows = app.Screen().Rows
+	folderIdx := -1
+	for i := range rows {
+		if rows[i].FolderPath == s2 {
+			folderIdx = i
+			break
+		}
+	}
+	if folderIdx < 0 {
+		t.Fatal("Season 2 folder row not found")
+	}
+	app.Screen().Cursor = folderIdx
+	if entry, play := app.Activate(); play || entry != nil {
+		t.Fatal("activating folder should not play anything")
+	}
+	if len(app.Stack) != 3 || app.Screen().Kind != "folder" || app.Screen().Root != s2 || app.Screen().Query != "" {
+		t.Fatalf("folder activation should push Season 2 with cleared query: depth=%d root=%s query=%q",
+			len(app.Stack), app.Screen().Root, app.Screen().Query)
+	}
+	inner := app.Screen()
+	if len(inner.Rows) != 3 || inner.Rows[0].FolderPath != filepath.Join(s2, "Extras") ||
+		inner.Rows[1].Key != s201 || inner.Rows[2].Entry.Name != "Show S02E02.mp4" {
+		t.Fatalf("folder inside view wrong: %v", folderLabels(inner.Rows))
+	}
+	if inner.Cursor != 0 {
+		t.Fatalf("inner folder cursor should be top, got %d", inner.Cursor)
+	}
+	// Play the watched file inside the subfolder.
+	inner.Cursor = 1
+	entry, play := app.Activate()
+	if !play || entry == nil || entry.Key != s201 {
+		t.Fatalf("expected to play nested S02E01, got %+v play=%v", entry, play)
+	}
+	app.GoBack()
+	if len(app.Stack) != 2 || app.Screen().Root != root || app.Screen().Query != "season 2" {
+		t.Fatalf("back should restore parent search: depth=%d query=%q", len(app.Stack), app.Screen().Query)
+	}
+	cur := app.CurrentRow()
+	if cur == nil || cur.FolderPath != s2 {
+		t.Fatalf("back should select the folder just exited, got %+v", cur)
+	}
+	app.ClearQuery()
+	app.GoBack()
+	if len(app.Stack) != 1 || app.Screen().Kind != "dirs" || !app.Running {
+		t.Fatalf("back from root folder should land on quick watch: depth=%d kind=%s", len(app.Stack), app.Screen().Kind)
+	}
+}
+
+func folderLabels(rows []Row) []string {
+	out := make([]string, len(rows))
+	for i, r := range rows {
+		if r.FolderPath != "" {
+			out[i] = "dir:" + filepath.Base(r.FolderPath)
+		} else if r.Entry != nil {
+			out[i] = r.Entry.Name
+		} else {
+			out[i] = r.Key
+		}
 	}
 	return out
 }
