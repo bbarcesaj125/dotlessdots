@@ -199,6 +199,26 @@ func readConfig() (map[string]any, error) {
 	return parsed, nil
 }
 
+type uiConfig struct {
+	ShowMissing bool
+}
+
+func loadUIConfig() (uiConfig, error) {
+	var cfg uiConfig
+	config, err := readConfig()
+	if err != nil {
+		return cfg, err
+	}
+	if raw, ok := config["show_missing"]; ok {
+		value, ok := raw.(bool)
+		if !ok {
+			return cfg, errors.New("config: 'show_missing' must be a boolean")
+		}
+		cfg.ShowMissing = value
+	}
+	return cfg, nil
+}
+
 func loadTheme(cliOverride string) (Theme, error) {
 	config, err := readConfig()
 	if err != nil {

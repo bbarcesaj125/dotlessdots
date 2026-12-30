@@ -174,6 +174,9 @@ func (a *TuiApp) folderCandidates(s *Screen, queryActive bool) []folderCandidate
 		entries, _ := listDirEntries(root)
 		var active, notStarted []*Entry
 		for _, e := range entries {
+			if e.Missing && !a.ShowMissing {
+				continue
+			}
 			if !e.Missing && e.Completed == 0 && e.Position <= 0 {
 				notStarted = append(notStarted, e)
 			} else {
@@ -187,19 +190,9 @@ func (a *TuiApp) folderCandidates(s *Screen, queryActive bool) []folderCandidate
 			}
 			return naturalCompare(active[i].Name, active[j].Name) < 0
 		})
-		// Files that have not been started follow Thunar-like ordering:
-		// most recently modified first (natural name on equal mtimes).
-		modTime := func(e *Entry) int64 {
-			if info, err := os.Stat(e.Key); err == nil {
-				return info.ModTime().UnixNano()
-			}
-			return 0
-		}
+		// Not-started files sort numerically/naturally ascending so episode
+		// numbers line up (S01E01, S01E02, ..., S01E10).
 		sort.SliceStable(notStarted, func(i, j int) bool {
-			mi, mj := modTime(notStarted[i]), modTime(notStarted[j])
-			if mi != mj {
-				return mi > mj
-			}
 			return naturalCompare(notStarted[i].Name, notStarted[j].Name) < 0
 		})
 		for _, e := range active {

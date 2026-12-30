@@ -471,7 +471,11 @@ func TestTuiAppFlow(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = os.Remove(mfile)
-	appm := NewTuiApp(filepath.Dir(mfile), false)
+	apph := NewTuiApp(filepath.Dir(mfile), false)
+	if len(apph.Screen().Rows) != 0 {
+		t.Fatalf("missing file should be hidden by default: %v", folderLabels(apph.Screen().Rows))
+	}
+	appm := NewTuiApp(filepath.Dir(mfile), false, true)
 	if entry, play := appm.Activate(); play || entry != nil || !strings.HasPrefix(appm.Message, "missing file") {
 		t.Fatalf("missing file should not play; message=%q", appm.Message)
 	}
@@ -726,11 +730,14 @@ func TestFolderRecursiveSearchColumnsAndToggle(t *testing.T) {
 	}
 }
 
-func TestDefaultSortNotStartedByMtime(t *testing.T) {
+func TestDefaultSortNumericAscending(t *testing.T) {
 	dir := setupEnv(t)
-	root := filepath.Join(dir, "media", "Mtime")
+	root := filepath.Join(dir, "media", "Order")
 	os.MkdirAll(filepath.Join(root, "Subfolder"), 0o755)
-	names := []string{"A_old.mp4", "B_new.mp4", "C_mid.mp4", "openedOnly.mp4", "oldwatched.mp4", "newwatched.mp4"}
+	names := []string{
+		"Show S01E01.mp4", "Show S01E02.mp4", "Show S01E10.mp4", "Show S01E03.mp4",
+		"Show S01E04.mp4", "Show S01E05.mp4",
+	}
 	for _, n := range names {
 		writeDummy(t, filepath.Join(root, n))
 	}
@@ -742,27 +749,26 @@ func TestDefaultSortNotStartedByMtime(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	setMtime("A_old.mp4", 1000)
-	setMtime("B_new.mp4", 4000)
-	setMtime("C_mid.mp4", 3000)
-	setMtime("openedOnly.mp4", 2000)
-	setMtime("oldwatched.mp4", 9000)
-	setMtime("newwatched.mp4", 100)
+	// Deliberately reverse the mtimes of not-started files: sorting must be
+	// numeric ascending by name, not by modification time.
+	setMtime("Show S01E01.mp4", 4000)
+	setMtime("Show S01E02.mp4", 1000)
+	setMtime("Show S01E10.mp4", 3000)
+	setMtime("Show S01E05.mp4", 5000)
+	setMtime("Show S01E03.mp4", 100)
+	setMtime("Show S01E04.mp4", 9000)
 
-	for _, key := range []string{
-		filepath.Join(root, "openedOnly.mp4"),
-		filepath.Join(root, "oldwatched.mp4"),
-		filepath.Join(root, "newwatched.mp4"),
-	} {
-		if _, err := recordOpen(key, 100, ""); err != nil {
+	for _, name := range []string{"Show S01E03.mp4", "Show S01E04.mp4", "Show S01E05.mp4"} {
+		if _, err := recordOpen(filepath.Join(root, name), 100, ""); err != nil {
 			t.Fatal(err)
 		}
 	}
-	// openedOnly has been opened (LastPlayed set) but still has status
-	// "not started"; it should sort with not-started files by mtime.
-	setEntryState(t, filepath.Join(root, "openedOnly.mp4"), 999, 0, 100, 0)
-	setEntryState(t, filepath.Join(root, "oldwatched.mp4"), 100, 40, 100, 0)
-	setEntryState(t, filepath.Join(root, "newwatched.mp4"), 500, 0, 100, 1)
+	// E05 was opened but still shows "not started"; it stays in the
+	// not-started group and sorts numerically.
+	setEntryState(t, filepath.Join(root, "Show S01E05.mp4"), 999, 0, 100, 0)
+	// Started files keep the existing last-played-descending order.
+	setEntryState(t, filepath.Join(root, "Show S01E03.mp4"), 100, 40, 100, 0)
+	setEntryState(t, filepath.Join(root, "Show S01E04.mp4"), 500, 0, 100, 1)
 
 	app := NewTuiApp(root, false)
 	var got []string
@@ -773,14 +779,108 @@ func TestDefaultSortNotStartedByMtime(t *testing.T) {
 			got = append(got, r.Entry.Name)
 		}
 	}
-	want := []string{"dir:Subfolder", "newwatched.mp4", "oldwatched.mp4", "B_new.mp4", "C_mid.mp4", "openedOnly.mp4", "A_old.mp4"}
+	want := []string{
+		"dir:Subfolder",
+		"Show S01E04.mp4", "Show S01E03.mp4",
+		"Show S01E01.mp4", "Show S01E02.mp4", "Show S01E05.mp4", "Show S01E10.mp4",
+	}
 	if strings.Join(got, "|") != strings.Join(want, "|") {
-		t.Fatalf("default mtime ordering wrong:\n got %v\nwant %v", got, want)
+		t.Fatalf("default numeric ordering wrong:\n got %v\nwant %v", got, want)
 	}
 	// Grid view shares the same row order.
 	app.ToggleGrid()
-	if len(app.Screen().Rows) != len(want) || app.Screen().Rows[3].Key != filepath.Join(root, "B_new.mp4") {
+	if len(app.Screen().Rows) != len(want) || app.Screen().Rows[3].Key != filepath.Join(root, "Show S01E01.mp4") {
 		t.Fatalf("grid should reuse the same default sort: %v", folderLabels(app.Screen().Rows))
+	}
+}
+
+func TestMissingFilesHiddenByConfig(t *testing.T) {
+	dir := setupEnv(t)
+	root := filepath.Join(dir, "media", "MissingTest")
+	os.MkdirAll(root, 0o755)
+	existing := filepath.Join(root, "existing.mp4")
+	gone := filepath.Join(root, "gone.mp4")
+	writeDummy(t, existing)
+	writeDummy(t, gone)
+	for _, key := range []string{existing, gone} {
+		if _, err := recordOpen(key, 100, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setEntryState(t, existing, 300, 30, 100, 0)
+	setEntryState(t, gone, 200, 50, 100, 0)
+	_ = os.Remove(gone)
+
+	hidden := NewTuiApp(root, false)
+	var hiddenNames []string
+	for _, r := range hidden.Screen().Rows {
+		if r.Entry != nil {
+			hiddenNames = append(hiddenNames, r.Entry.Name)
+		}
+	}
+	if strings.Join(hiddenNames, "|") != "existing.mp4" {
+		t.Fatalf("missing files should be hidden by default, got %v", hiddenNames)
+	}
+	shown := NewTuiApp(root, false, true)
+	foundMissing := false
+	for _, r := range shown.Screen().Rows {
+		if r.Entry != nil && r.Entry.Name == "gone.mp4" {
+			foundMissing = true
+			if entryStatusPlain(r.Entry) != "! missing" {
+				t.Fatalf("missing row status wrong: %q", r.Text)
+			}
+		}
+	}
+	if !foundMissing {
+		t.Fatalf("show_missing=true should include missing files: %v", folderLabels(shown.Screen().Rows))
+	}
+	// wj files screen follows the same setting.
+	hiddenFiles := NewTuiApp("", true)
+	for _, r := range hiddenFiles.Screen().Rows {
+		if r.Entry != nil && r.Entry.Name == "gone.mp4" {
+			t.Fatal("files screen should hide missing entries by default")
+		}
+	}
+	shownFiles := NewTuiApp("", true, true)
+	shownMissing := false
+	for _, r := range shownFiles.Screen().Rows {
+		if r.Entry != nil && r.Entry.Name == "gone.mp4" {
+			shownMissing = true
+		}
+	}
+	if !shownMissing {
+		t.Fatal("files screen with show_missing=true should include missing entries")
+	}
+	// Grid view reuses the filtered rows.
+	hidden.ToggleGrid()
+	for _, r := range hidden.Screen().Rows {
+		if r.Entry != nil && r.Entry.Name == "gone.mp4" {
+			t.Fatal("grid should not show hidden missing files")
+		}
+	}
+
+	// Config parsing.
+	cfgDir := filepath.Join(dir, "cfg")
+	os.MkdirAll(cfgDir, 0o755)
+	write := func(content string) {
+		t.Helper()
+		p := filepath.Join(cfgDir, "config.toml")
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("WJ_CONFIG", p)
+	}
+	write("theme = \"terminal\"\n")
+	if cfg, err := loadUIConfig(); err != nil || cfg.ShowMissing {
+		t.Fatalf("show_missing should default to false: %+v %v", cfg, err)
+	}
+	write("show_missing = true\n")
+	if cfg, err := loadUIConfig(); err != nil || !cfg.ShowMissing {
+		t.Fatalf("show_missing = true should parse: %+v %v", cfg, err)
+	}
+	write("show_missing = \"yes\"\n")
+	if _, err := loadUIConfig(); err == nil || !strings.Contains(err.Error(), "must be a boolean") {
+		t.Fatalf("invalid show_missing should error, got %v", err)
 	}
 }
 

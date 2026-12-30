@@ -2,6 +2,9 @@
 # Precedence: --theme=<name> > WJ_THEME > this file > "terminal".
 theme = "opencode"
 
+# Hidden journal entries whose files no longer exist (default: false).
+show_missing = false
+
 # Optional per-role overrides on top of the chosen theme.
 # Values: #rrggbb (or "default" for the terminal's own fg/bg).
 # Roles: bg, fg, muted, accent, border, selected_bg, selected_fg, match,

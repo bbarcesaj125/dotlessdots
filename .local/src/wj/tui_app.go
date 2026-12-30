@@ -28,13 +28,17 @@ type TuiApp struct {
 	Message     string
 	PreviewOn   bool
 	ShowFolders bool
+	ShowMissing bool
 	GridView    bool
 	ListWidth   int
 	onChange    func()
 }
 
-func NewTuiApp(startDir string, filesOnly bool) *TuiApp {
+func NewTuiApp(startDir string, filesOnly bool, showMissing ...bool) *TuiApp {
 	app := &TuiApp{Running: true, PreviewOn: true, ShowFolders: true, ListWidth: 100}
+	if len(showMissing) > 0 {
+		app.ShowMissing = showMissing[0]
+	}
 	if filesOnly {
 		app.Stack = append(app.Stack, &Screen{Kind: "files"})
 	} else {
@@ -87,7 +91,17 @@ func (a *TuiApp) load(s *Screen, initial, useDefault bool) {
 		allRows = buildFolderRows(candidates, a.ListWidth, hasQuery)
 		s.DefaultCursor = 0
 	default:
-		s.Entries = recentEntries()
+		entries := recentEntries()
+		if !a.ShowMissing {
+			filtered := entries[:0]
+			for _, e := range entries {
+				if !e.Missing {
+					filtered = append(filtered, e)
+				}
+			}
+			entries = filtered
+		}
+		s.Entries = entries
 		allRows = tuiFileRows(s.Entries)
 		s.DefaultCursor = 0
 		s.Scanning = false

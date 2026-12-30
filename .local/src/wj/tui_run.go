@@ -97,6 +97,11 @@ func tuiRun(startDir string, filesOnly bool) int {
 		fmt.Fprintf(os.Stderr, "wj: theme: %v\n", err)
 		return 2
 	}
+	uiCfg, err := loadUIConfig()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "wj: config: %v\n", err)
+		return 2
+	}
 	if !term.IsTerminal(int(os.Stdin.Fd())) || !term.IsTerminal(int(os.Stdout.Fd())) {
 		fmt.Fprintln(os.Stderr, "wj: the TUI picker needs a terminal; use --picker=fzf (or WJ_PICKER=fzf) instead.")
 		return 1
@@ -116,7 +121,7 @@ func tuiRun(startDir string, filesOnly bool) int {
 	renderer.onReady = func() {
 		_ = scr.PostEvent(tcell.NewEventInterrupt(nil))
 	}
-	app := NewTuiApp(startDir, filesOnly)
+	app := NewTuiApp(startDir, filesOnly, uiCfg.ShowMissing)
 	app.onChange = renderer.onReady
 	{
 		w, h := scr.Size()
