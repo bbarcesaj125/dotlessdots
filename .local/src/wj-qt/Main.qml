@@ -22,6 +22,9 @@ ApplicationWindow {
     palette.highlight: theme.highlight
     palette.highlightedText: theme.highlightedText
     palette.placeholderText: theme.placeholderText
+    palette.mid: theme.mid
+    palette.toolTipBase: theme.card
+    palette.toolTipText: theme.windowText
 
     // ---------------------------------------------------------------------
     // State
@@ -63,42 +66,40 @@ ApplicationWindow {
     component IconBtn: ToolButton {
         id: ib
         property string iconId: ""
-        implicitWidth: 34
+        property bool showArrow: false
+        implicitWidth: showArrow ? 50 : 34
         implicitHeight: 32
         flat: true
         background: Rectangle {
             radius: 5
             color: ib.down ? theme.selected : (ib.hovered ? theme.hover : "transparent")
         }
-        contentItem: Image {
-            source: "image://icons/" + ib.iconId
-            sourceSize.width: 18
-            sourceSize.height: 18
-            width: 18
-            height: 18
-            anchors.centerIn: parent
-            fillMode: Image.PreserveAspectFit
-            opacity: ib.enabled ? 1.0 : 0.35
-        }
-    }
-
-    component FlatBtn: ToolButton {
-        id: fb
-        flat: true
-        implicitHeight: 32
-        leftPadding: 10
-        rightPadding: 10
-        background: Rectangle {
-            radius: 5
-            color: fb.down ? theme.selected : (fb.hovered ? theme.hover : "transparent")
-        }
-        contentItem: Text {
-            text: fb.text
-            color: fb.down ? theme.selectedText : theme.windowText
-            font.pixelSize: 13
-            verticalAlignment: Text.AlignVCenter
-            horizontalAlignment: Text.AlignHCenter
-            elide: Text.ElideRight
+        contentItem: Item {
+            implicitWidth: btnRow.implicitWidth
+            implicitHeight: 20
+            Row {
+                id: btnRow
+                anchors.centerIn: parent
+                spacing: 2
+                Image {
+                    width: 18
+                    height: 18
+                    anchors.verticalCenter: parent.verticalCenter
+                    source: "image://icons/" + ib.iconId
+                    sourceSize.width: 18
+                    sourceSize.height: 18
+                    fillMode: Image.PreserveAspectFit
+                    smooth: true
+                    opacity: ib.enabled ? 1.0 : 0.35
+                }
+                Text {
+                    visible: ib.showArrow
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: "▾"
+                    color: ib.enabled ? theme.windowText : theme.placeholderText
+                    font.pixelSize: 10
+                }
+            }
         }
     }
 
@@ -215,6 +216,62 @@ ApplicationWindow {
         return out
     }
 
+    function sideSelected(entry) {
+        return !!entry && !entry.header && !!entry.dir && root.currentDir === entry.dir.path
+    }
+
+    function sideFlag(entry, flag) {
+        return !!entry && !entry.header && !!entry.dir && !!entry.dir[flag]
+    }
+
+    function groupRank(group) {
+        if (group === "pinned")
+            return 0
+        if (group === "favorite")
+            return 1
+        return 2
+    }
+
+    function naturalCompare(a, b) {
+        var ax = String(a).toLowerCase().match(/(\d+|\D+)/g) || []
+        var bx = String(b).toLowerCase().match(/(\d+|\D+)/g) || []
+        var count = Math.min(ax.length, bx.length)
+        for (var i = 0; i < count; i++) {
+            var x = ax[i]
+            var y = bx[i]
+            var xn = /^\d+$/.test(x)
+            var yn = /^\d+$/.test(y)
+            if (xn && yn) {
+                var diff = parseInt(x, 10) - parseInt(y, 10)
+                if (diff !== 0)
+                    return diff
+                if (x.length !== y.length)
+                    return x.length - y.length
+            } else if (x !== y) {
+                return x < y ? -1 : 1
+            }
+        }
+        return ax.length - bx.length
+    }
+
+    function buildQuickWatchRows() {
+        if (!root.showFolders)
+            return []
+        var list = root.quickDirs.filter(function(d) {
+            return root.showMissing || !d.missing
+        })
+        if (root.sortMode === "numeric") {
+            list = list.slice().sort(function(a, b) {
+                var ga = root.groupRank(a.group)
+                var gb = root.groupRank(b.group)
+                if (ga !== gb)
+                    return ga - gb
+                return root.naturalCompare(a.name, b.name)
+            })
+        }
+        return list.map(root.dirToRow)
+    }
+
     function dirToRow(d) {
         return {
             key: d.path,
@@ -233,14 +290,7 @@ ApplicationWindow {
     }
 
     function displayName(item) {
-        var prefix = ""
-        if (item.isQuick) {
-            if (item.pinned)
-                prefix += "📌 "
-            if (item.favorite)
-                prefix += "★ "
-        }
-        return prefix + item.name
+        return item.name || ""
     }
 
     function displayStatus(item) {
@@ -265,7 +315,7 @@ ApplicationWindow {
             if (data && !data.error) {
                 root.quickDirs = data.folders || []
                 if (root.currentDir === "")
-                    root.rows = root.quickDirs.map(root.dirToRow)
+                    root.rows = root.buildQuickWatchRows()
             }
             if (cb)
                 cb()
@@ -273,7 +323,7 @@ ApplicationWindow {
     }
 
     function loadQuickWatchRows() {
-        root.rows = root.quickDirs.map(root.dirToRow)
+        root.rows = root.buildQuickWatchRows()
         root.queryText = ""
         root.effectiveQuery = ""
         root.loadingFolder = false
@@ -505,9 +555,14 @@ ApplicationWindow {
         })
     }
 
-    function setFolderSort(mode) {
-        if (root.currentDir === "" || root.sortMode === mode)
+    function setSortMode(mode) {
+        if (root.sortMode === mode)
             return
+        if (root.currentDir === "") {
+            root.sortMode = mode
+            root.loadQuickWatchRows()
+            return
+        }
         root.req("set-sort", { dir: root.currentDir, mode: mode }, function(data) {
             if (data && data.error) {
                 root.flash(data.error)
@@ -526,8 +581,11 @@ ApplicationWindow {
             }
             if (key === "show_missing")
                 root.defaultShowMissing = (String(value) === "true")
-            if (key === "folder_sort")
+            if (key === "folder_sort") {
                 root.defaultFolderSort = String(value)
+                if (root.currentDir === "")
+                    root.sortMode = String(value)
+            }
             root.loadCurrent()
             root.flash("Saved setting")
         })
@@ -568,9 +626,22 @@ ApplicationWindow {
         }
     }
 
-    function openContext(item) {
+    function openContext(item, anchor, x, y) {
         root.contextItem = item
-        contextMenu.popup()
+        if (anchor)
+            contextMenu.popup(anchor, x, y)
+        else
+            contextMenu.popup()
+    }
+
+    function openViewMenu() {
+        viewMenu.popup(viewMenuButton, 0, viewMenuButton.height + 4)
+    }
+
+    function openSettingsMenu() {
+        settingsMenu.popup(settingsMenuButton,
+            settingsMenuButton.width - settingsMenu.width,
+            settingsMenuButton.height + 4)
     }
 
     function openInfo(title, text) {
@@ -585,6 +656,8 @@ ApplicationWindow {
                 root.defaultShowMissing = !!data.show_missing
                 root.showMissing = root.defaultShowMissing
                 root.defaultFolderSort = data.folder_sort || "mtime"
+                if (root.currentDir === "")
+                    root.sortMode = root.defaultFolderSort
             }
             root.req("dirs", {}, function(rd) {
                 if (rd && !rd.error)
@@ -641,8 +714,7 @@ ApplicationWindow {
                 anchors.bottom: parent.bottom
                 width: parent.width
                 height: 1
-                color: theme.mid
-                opacity: 0.45
+                color: theme.border
             }
 
             RowLayout {
@@ -655,13 +727,13 @@ ApplicationWindow {
                 IconBtn { iconId: "forward"; enabled: root.forwardStack.length > 0; onClicked: root.goForward(); ToolTip.visible: hovered; ToolTip.text: "Forward (Alt+Right)" }
                 IconBtn { iconId: "up"; enabled: root.currentDir !== ""; onClicked: root.goUp(); ToolTip.visible: hovered; ToolTip.text: "Parent folder (Alt+Up)" }
 
-                FlatBtn {
+                IconBtn {
                     id: viewMenuButton
-                    text: "▦ ▾"
-                    onClicked: viewMenu.open()
+                    iconId: root.viewMode === "icons" ? "view-grid" : "view-list"
+                    showArrow: true
+                    onClicked: root.openViewMenu()
                     ToolTip.visible: hovered
                     ToolTip.text: "View options"
-                    Layout.preferredWidth: 52
                 }
 
                 Flickable {
@@ -704,6 +776,7 @@ ApplicationWindow {
 
                 TextField {
                     id: searchField
+                    objectName: "searchField"
                     Layout.preferredWidth: 260
                     implicitHeight: 32
                     enabled: root.currentDir !== ""
@@ -711,19 +784,59 @@ ApplicationWindow {
                     text: root.queryText
                     color: theme.text
                     placeholderTextColor: theme.placeholderText
+                    selectionColor: theme.highlight
+                    selectedTextColor: theme.highlightedText
                     selectByMouse: true
                     font.pixelSize: 13
-                    leftPadding: 10
-                    rightPadding: 30
+                    leftPadding: 32
+                    rightPadding: 32
                     background: Rectangle {
                         radius: 6
                         color: theme.base
                         border.width: 1
-                        border.color: searchField.activeFocus ? theme.highlight : theme.mid
+                        border.color: searchField.activeFocus ? theme.highlight : theme.border
                     }
-                    onTextEdited: function(newText) {
-                        root.queryText = newText
+                    Image {
+                        anchors.left: parent.left
+                        anchors.leftMargin: 9
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 15
+                        height: 15
+                        source: "image://icons/search"
+                        sourceSize.width: 15
+                        sourceSize.height: 15
+                        fillMode: Image.PreserveAspectFit
+                        smooth: true
+                        opacity: searchField.enabled ? 0.75 : 0.3
+                    }
+                    IconBtn {
+                        objectName: "clearSearchButton"
+                        anchors.right: parent.right
+                        anchors.rightMargin: 3
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 26
+                        height: 26
+                        visible: root.queryText !== ""
+                        iconId: "clear"
+                        z: 2
+                        onClicked: {
+                            root.queryText = ""
+                            root.effectiveQuery = ""
+                            searchTimer.stop()
+                            root.loadFolder()
+                            searchField.forceActiveFocus()
+                        }
+                        ToolTip.visible: hovered
+                        ToolTip.text: "Clear search"
+                    }
+                    onTextEdited: {
+                        root.queryText = searchField.text
                         searchTimer.restart()
+                    }
+                    onAccepted: {
+                        searchTimer.stop()
+                        root.effectiveQuery = root.queryText.trim()
+                        root.loadFolder()
                     }
                     Keys.onEscapePressed: function(event) {
                         root.queryText = ""
@@ -733,35 +846,22 @@ ApplicationWindow {
                     }
                 }
 
-                FlatBtn {
-                    visible: root.queryText !== ""
-                    text: "✕"
-                    Layout.preferredWidth: 32
-                    leftPadding: 0
-                    rightPadding: 0
-                    onClicked: {
-                        root.queryText = ""
-                        root.effectiveQuery = ""
-                        searchTimer.stop()
-                        root.loadFolder()
-                        searchField.forceActiveFocus()
+                Item {
+                    Layout.preferredWidth: 22
+                    Layout.preferredHeight: 22
+                    BusyIndicator {
+                        anchors.centerIn: parent
+                        running: root.loadingFolder
+                        visible: root.loadingFolder
+                        implicitWidth: 22
+                        implicitHeight: 22
                     }
                 }
 
-                BusyIndicator {
-                    running: root.loadingFolder
-                    visible: root.loadingFolder
-                    implicitWidth: 22
-                    implicitHeight: 22
-                    Layout.preferredWidth: 22
-                    Layout.preferredHeight: 22
-                }
-
-                FlatBtn {
+                IconBtn {
                     id: settingsMenuButton
-                    text: "☰"
-                    Layout.preferredWidth: 40
-                    onClicked: settingsMenu.open()
+                    iconId: "menu"
+                    onClicked: root.openSettingsMenu()
                     ToolTip.visible: hovered
                     ToolTip.text: "Settings"
                 }
@@ -780,14 +880,13 @@ ApplicationWindow {
             Rectangle {
                 Layout.preferredWidth: 232
                 Layout.fillHeight: true
-                color: theme.window
+                color: theme.sidebar
 
                 Rectangle {
                     anchors.right: parent.right
                     width: 1
                     height: parent.height
-                    color: theme.mid
-                    opacity: 0.4
+                    color: theme.border
                 }
 
                 ColumnLayout {
@@ -807,12 +906,13 @@ ApplicationWindow {
                             anchors.rightMargin: 8
                             spacing: 8
                             Image {
-                                source: "image://icons/home"
+                                source: "image://icons/quickwatch"
                                 sourceSize.width: 18
                                 sourceSize.height: 18
                                 Layout.preferredWidth: 18
                                 Layout.preferredHeight: 18
                                 fillMode: Image.PreserveAspectFit
+                                smooth: true
                             }
                             Text {
                                 text: "Quick Watch"
@@ -867,7 +967,7 @@ ApplicationWindow {
                                     Rectangle {
                                         visible: !sideEntry.entry.header
                                         anchors.fill: parent
-                                        color: !sideEntry.entry.header && root.currentDir === sideEntry.entry.dir.path
+                                        color: root.sideSelected(sideEntry.entry)
                                                ? theme.selected
                                                : (sideHover.hovered ? theme.hover : "transparent")
                                         HoverHandler { id: sideHover; enabled: !sideEntry.entry.header }
@@ -887,17 +987,33 @@ ApplicationWindow {
                                             }
                                             Text {
                                                 text: sideEntry.entry.header ? "" : sideEntry.entry.dir.name
-                                                color: (!sideEntry.entry.header && root.currentDir === sideEntry.entry.dir.path) ? theme.selectedText : theme.windowText
+                                                color: root.sideSelected(sideEntry.entry) ? theme.selectedText : theme.windowText
                                                 font.pixelSize: 13
                                                 Layout.fillWidth: true
                                                 elide: Text.ElideRight
                                                 verticalAlignment: Text.AlignVCenter
                                             }
-                                            Text {
-                                                visible: !sideEntry.entry.header && (sideEntry.entry.dir.pinned || sideEntry.entry.dir.favorite)
-                                                text: sideEntry.entry.header ? "" : ((sideEntry.entry.dir.pinned ? "📌 " : "") + (sideEntry.entry.dir.favorite ? "★" : ""))
-                                                color: (!sideEntry.entry.header && root.currentDir === sideEntry.entry.dir.path) ? theme.selectedText : theme.placeholderText
-                                                font.pixelSize: 11
+                                            Image {
+                                                visible: root.sideFlag(sideEntry.entry, "pinned")
+                                                source: "image://icons/pin"
+                                                sourceSize.width: 14
+                                                sourceSize.height: 14
+                                                Layout.preferredWidth: 14
+                                                Layout.preferredHeight: 14
+                                                fillMode: Image.PreserveAspectFit
+                                                smooth: true
+                                                opacity: root.sideSelected(sideEntry.entry) ? 0.9 : 0.7
+                                            }
+                                            Image {
+                                                visible: root.sideFlag(sideEntry.entry, "favorite")
+                                                source: "image://icons/favorite"
+                                                sourceSize.width: 14
+                                                sourceSize.height: 14
+                                                Layout.preferredWidth: 14
+                                                Layout.preferredHeight: 14
+                                                fillMode: Image.PreserveAspectFit
+                                                smooth: true
+                                                opacity: root.sideSelected(sideEntry.entry) ? 0.9 : 0.7
                                             }
                                         }
                                         MouseArea {
@@ -907,7 +1023,7 @@ ApplicationWindow {
                                                 if (sideEntry.entry.header)
                                                     return
                                                 if (mouse.button === Qt.RightButton)
-                                                    root.openContext(root.sidebarContext(sideEntry.entry.dir))
+                                                    root.openContext(root.sidebarContext(sideEntry.entry.dir), sideEntry, mouse.x, mouse.y)
                                                 else
                                                     root.openFolder(sideEntry.entry.dir.path)
                                             }
@@ -949,8 +1065,13 @@ ApplicationWindow {
                     color: theme.placeholderText
                     font.pixelSize: 14
                     text: {
-                        if (root.currentDir === "")
+                        if (root.currentDir === "") {
+                            if (root.quickDirs.length > 0 && !root.showFolders)
+                                return "Folder tiles are hidden — enable View options → Show Folders"
+                            if (root.quickDirs.length > 0)
+                                return "No watched folders match the current filter — check View options → Show Missing Files"
                             return "No watched folders yet — play something in mpv or pin a folder with wj pin <dir>"
+                        }
                         if (root.effectiveQuery !== "")
                             return "No matches for “" + root.effectiveQuery + "”"
                         return "This folder is empty"
@@ -1003,7 +1124,7 @@ ApplicationWindow {
                                 grid.forceActiveFocus()
                                 grid.currentIndex = index
                                 if (mouse.button === Qt.RightButton)
-                                    root.openContext(root.rowContext(tile.item))
+                                    root.openContext(root.rowContext(tile.item), tile, mouse.x, mouse.y)
                             }
                             onDoubleClicked: function(mouse) {
                                 if (mouse.button === Qt.LeftButton)
@@ -1025,9 +1146,56 @@ ApplicationWindow {
                                     visible: tile.item.kind === "file"
                                     color: "transparent"
                                     border.width: 1
-                                    border.color: theme.mid
-                                    opacity: 0.8
+                                    border.color: theme.border
                                     radius: 4
+                                }
+
+                                Row {
+                                    visible: !!tile.item.pinned || !!tile.item.favorite
+                                    anchors.top: parent.top
+                                    anchors.right: parent.right
+                                    anchors.topMargin: 5
+                                    anchors.rightMargin: 5
+                                    spacing: 4
+                                    z: 2
+                                    Rectangle {
+                                        visible: !!tile.item.pinned
+                                        width: 22
+                                        height: 22
+                                        radius: 11
+                                        color: theme.card
+                                        border.width: 1
+                                        border.color: theme.border
+                                        Image {
+                                            anchors.centerIn: parent
+                                            width: 13
+                                            height: 13
+                                            source: "image://icons/pin"
+                                            sourceSize.width: 13
+                                            sourceSize.height: 13
+                                            fillMode: Image.PreserveAspectFit
+                                            smooth: true
+                                        }
+                                    }
+                                    Rectangle {
+                                        visible: !!tile.item.favorite
+                                        width: 22
+                                        height: 22
+                                        radius: 11
+                                        color: theme.card
+                                        border.width: 1
+                                        border.color: theme.border
+                                        Image {
+                                            anchors.centerIn: parent
+                                            width: 13
+                                            height: 13
+                                            source: "image://icons/favorite"
+                                            sourceSize.width: 13
+                                            sourceSize.height: 13
+                                            fillMode: Image.PreserveAspectFit
+                                            smooth: true
+                                        }
+                                    }
                                 }
 
                                 Image {
@@ -1065,7 +1233,8 @@ ApplicationWindow {
                                     sourceSize.width: 96
                                     sourceSize.height: 96
                                     fillMode: Image.PreserveAspectFit
-                                    opacity: 0.7
+                                    smooth: true
+                                    opacity: 0.85
                                 }
 
                                 Text {
@@ -1140,7 +1309,7 @@ ApplicationWindow {
                         anchors.left: parent.left
                         anchors.right: parent.right
                         height: 32
-                        color: theme.window
+                        color: theme.card
                         RowLayout {
                             anchors.fill: parent
                             anchors.leftMargin: 12
@@ -1152,7 +1321,7 @@ ApplicationWindow {
                             Text { text: "Subfolder"; color: theme.placeholderText; font.pixelSize: 11; Layout.preferredWidth: 170; elide: Text.ElideRight }
                             Text { text: "Last played"; color: theme.placeholderText; font.pixelSize: 11; Layout.preferredWidth: 90; elide: Text.ElideRight }
                         }
-                        Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: theme.mid; opacity: 0.4 }
+                        Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: theme.border }
                     }
 
                     ListView {
@@ -1193,7 +1362,7 @@ ApplicationWindow {
                                     detailsList.forceActiveFocus()
                                     detailsList.currentIndex = index
                                     if (mouse.button === Qt.RightButton)
-                                        root.openContext(root.rowContext(detRow.item))
+                                        root.openContext(root.rowContext(detRow.item), detRow, mouse.x, mouse.y)
                                 }
                                 onDoubleClicked: function(mouse) {
                                     if (mouse.button === Qt.LeftButton)
@@ -1217,8 +1386,8 @@ ApplicationWindow {
                                         radius: 3
                                         color: "transparent"
                                         border.width: 1
-                                        border.color: theme.mid
-                                        opacity: 0.6
+                                        border.color: theme.border
+                                        opacity: 0.8
                                         visible: detRow.item.kind === "file"
                                     }
                                     Image {
@@ -1251,18 +1420,45 @@ ApplicationWindow {
                                         sourceSize.width: 32
                                         sourceSize.height: 32
                                         fillMode: Image.PreserveAspectFit
-                                        opacity: 0.6
+                                        smooth: true
+                                        opacity: 0.75
                                     }
                                 }
 
-                                Text {
+                                RowLayout {
                                     Layout.fillWidth: true
-                                    text: root.highlightHtml(root.displayName(detRow.item), detRow.item.name_hits || [], detailsList.currentIndex === index)
-                                    textFormat: Text.StyledText
-                                    color: detailsList.currentIndex === index ? theme.selectedText : theme.text
-                                    font.pixelSize: 13
-                                    elide: Text.ElideMiddle
-                                    verticalAlignment: Text.AlignVCenter
+                                    spacing: 5
+                                    Image {
+                                        visible: !!detRow.item.pinned
+                                        source: "image://icons/pin"
+                                        sourceSize.width: 13
+                                        sourceSize.height: 13
+                                        Layout.preferredWidth: 13
+                                        Layout.preferredHeight: 13
+                                        fillMode: Image.PreserveAspectFit
+                                        smooth: true
+                                        opacity: detailsList.currentIndex === index ? 0.9 : 0.7
+                                    }
+                                    Image {
+                                        visible: !!detRow.item.favorite
+                                        source: "image://icons/favorite"
+                                        sourceSize.width: 13
+                                        sourceSize.height: 13
+                                        Layout.preferredWidth: 13
+                                        Layout.preferredHeight: 13
+                                        fillMode: Image.PreserveAspectFit
+                                        smooth: true
+                                        opacity: detailsList.currentIndex === index ? 0.9 : 0.7
+                                    }
+                                    Text {
+                                        Layout.fillWidth: true
+                                        text: root.highlightHtml(root.displayName(detRow.item), detRow.item.name_hits || [], detailsList.currentIndex === index)
+                                        textFormat: Text.StyledText
+                                        color: detailsList.currentIndex === index ? theme.selectedText : theme.text
+                                        font.pixelSize: 13
+                                        elide: Text.ElideMiddle
+                                        verticalAlignment: Text.AlignVCenter
+                                    }
                                 }
                                 Text {
                                     Layout.preferredWidth: 150
@@ -1303,9 +1499,9 @@ ApplicationWindow {
                     width: toastText.implicitWidth + 28
                     height: 34
                     radius: 8
-                    color: theme.window
+                    color: theme.card
                     border.width: 1
-                    border.color: theme.mid
+                    border.color: theme.border
                     z: 10
                     Text {
                         id: toastText
@@ -1324,15 +1520,26 @@ ApplicationWindow {
     // ---------------------------------------------------------------------
     Menu {
         id: viewMenu
-        width: 270
+        objectName: "viewMenu"
+        width: 280
+        background: Rectangle {
+            implicitWidth: 280
+            implicitHeight: 40
+            color: theme.card
+            border.width: 1
+            border.color: theme.border
+            radius: 6
+        }
         MenuItem {
             text: "Icons"
+            icon.source: "image://icons/view-grid"
             checkable: true
             checked: root.viewMode === "icons"
             onTriggered: root.viewMode = "icons"
         }
         MenuItem {
             text: "Details"
+            icon.source: "image://icons/view-list"
             checkable: true
             checked: root.viewMode === "details"
             onTriggered: root.viewMode = "details"
@@ -1340,40 +1547,57 @@ ApplicationWindow {
         MenuSeparator { }
         MenuItem {
             text: "Zoom In"
+            icon.source: "image://icons/zoom-in"
             enabled: root.zoomStep < root.zoomWidths.length - 1
             onTriggered: root.zoomStep = Math.min(root.zoomWidths.length - 1, root.zoomStep + 1)
         }
         MenuItem {
             text: "Zoom Out"
+            icon.source: "image://icons/zoom-out"
             enabled: root.zoomStep > 0
             onTriggered: root.zoomStep = Math.max(0, root.zoomStep - 1)
         }
         Menu {
+            objectName: "viewSortMenu"
             title: "Sort By"
-            enabled: root.currentDir !== ""
+            width: 280
+            icon.source: "image://icons/sort"
+            icon.width: 16
+            icon.height: 16
+            background: Rectangle {
+                implicitWidth: 280
+                implicitHeight: 40
+                color: theme.card
+                border.width: 1
+                border.color: theme.border
+                radius: 6
+            }
             MenuItem {
                 text: "Modified time (newest first)"
+                icon.source: "image://icons/sort"
                 checkable: true
                 checked: root.sortMode === "mtime"
-                onTriggered: root.setFolderSort("mtime")
+                onTriggered: root.setSortMode("mtime")
             }
             MenuItem {
                 text: "Numeric (S01E01, S01E02, …)"
+                icon.source: "image://icons/sort"
                 checkable: true
                 checked: root.sortMode === "numeric"
-                onTriggered: root.setFolderSort("numeric")
+                onTriggered: root.setSortMode("numeric")
             }
         }
         MenuSeparator { }
         MenuItem {
             text: "Show Previews\tF12"
+            icon.source: "image://icons/previews"
             checkable: true
             checked: root.previewsOn
             onTriggered: root.previewsOn = !root.previewsOn
         }
         MenuItem {
             text: "Show Folders"
-            enabled: root.currentDir !== ""
+            icon.source: "image://icons/folders"
             checkable: true
             checked: root.showFolders
             onTriggered: {
@@ -1383,7 +1607,7 @@ ApplicationWindow {
         }
         MenuItem {
             text: "Show Missing Files"
-            enabled: root.currentDir !== ""
+            icon.source: "image://icons/missing"
             checkable: true
             checked: root.showMissing
             onTriggered: {
@@ -1394,6 +1618,7 @@ ApplicationWindow {
         MenuSeparator { }
         MenuItem {
             text: "Refresh\tF5"
+            icon.source: "image://icons/refresh"
             onTriggered: root.refreshCurrent()
         }
     }
@@ -1403,23 +1628,48 @@ ApplicationWindow {
     // ---------------------------------------------------------------------
     Menu {
         id: settingsMenu
-        width: 280
+        objectName: "settingsMenu"
+        width: 290
+        background: Rectangle {
+            implicitWidth: 290
+            implicitHeight: 40
+            color: theme.card
+            border.width: 1
+            border.color: theme.border
+            radius: 6
+        }
         MenuItem {
             text: "Show missing files by default"
+            icon.source: "image://icons/missing"
             checkable: true
             checked: root.defaultShowMissing
             onTriggered: root.setConfigValue("show_missing", !root.defaultShowMissing)
         }
         Menu {
+            objectName: "settingsSortMenu"
             title: "Default folder sort"
+            width: 290
+            icon.source: "image://icons/sort"
+            icon.width: 16
+            icon.height: 16
+            background: Rectangle {
+                implicitWidth: 290
+                implicitHeight: 40
+                color: theme.card
+                border.width: 1
+                border.color: theme.border
+                radius: 6
+            }
             MenuItem {
                 text: "Modified time (newest first)"
+                icon.source: "image://icons/sort"
                 checkable: true
                 checked: root.defaultFolderSort === "mtime"
                 onTriggered: root.setConfigValue("folder_sort", "mtime")
             }
             MenuItem {
                 text: "Numeric (S01E01, S01E02, …)"
+                icon.source: "image://icons/sort"
                 checkable: true
                 checked: root.defaultFolderSort === "numeric"
                 onTriggered: root.setConfigValue("folder_sort", "numeric")
@@ -1428,30 +1678,36 @@ ApplicationWindow {
         MenuSeparator { }
         MenuItem {
             text: "Backup journal now"
+            icon.source: "image://icons/backup"
             onTriggered: root.backupNow()
         }
         MenuItem {
             text: "Refresh\tF5"
+            icon.source: "image://icons/refresh"
             onTriggered: root.refreshCurrent()
         }
         MenuItem {
             text: "Open config.toml"
+            icon.source: "image://icons/config"
             onTriggered: Qt.openUrlExternally("file://" + configPath)
         }
         MenuSeparator { }
         MenuItem {
             text: "Keyboard shortcuts"
+            icon.source: "image://icons/shortcuts"
             onTriggered: root.openInfo("Keyboard shortcuts",
                 "F5 — Refresh\nF12 — Toggle previews\nCtrl+F — Focus search\nAlt+← / Alt+→ — Back / Forward\nAlt+↑ — Parent folder\nCtrl+Q — Quit\n\nDouble-click: play file / open folder\nRight-click: play, pin, favorite, mark status")
         }
         MenuItem {
             text: "About wj-qt"
+            icon.source: "image://icons/about"
             onTriggered: root.openInfo("wj-qt",
                 "Qt Quick browser for the wj watch journal.\n\nPlayback uses external mpv; the watch-journal.lua script keeps recording progress. CLI and terminal TUI remain available via wj.")
         }
         MenuSeparator { }
         MenuItem {
             text: "Quit\tCtrl+Q"
+            icon.source: "image://icons/quit"
             onTriggered: Qt.quit()
         }
     }
@@ -1461,15 +1717,26 @@ ApplicationWindow {
     // ---------------------------------------------------------------------
     Menu {
         id: contextMenu
+        objectName: "contextMenu"
         width: 220
+        background: Rectangle {
+            implicitWidth: 220
+            implicitHeight: 40
+            color: theme.card
+            border.width: 1
+            border.color: theme.border
+            radius: 6
+        }
 
         MenuItem {
             text: "Play"
+            icon.source: "image://icons/play"
             visible: root.contextItem !== null && root.contextItem.kind === "file"
             onTriggered: root.playFile(root.contextItem.key)
         }
         MenuItem {
             text: "Open"
+            icon.source: "image://icons/open"
             visible: root.contextItem !== null && root.contextItem.kind === "folder"
             onTriggered: root.openFolder(root.contextItem.key)
         }
@@ -1478,11 +1745,15 @@ ApplicationWindow {
         }
         MenuItem {
             text: root.contextItem !== null && root.contextItem.pinned ? "Unpin" : "Pin"
+            icon.source: root.contextItem !== null && root.contextItem.pinned
+                         ? "image://icons/unpin" : "image://icons/pin"
             visible: root.contextItem !== null && root.contextItem.kind === "folder"
             onTriggered: root.togglePin(root.contextItem)
         }
         MenuItem {
             text: root.contextItem !== null && root.contextItem.favorite ? "Remove favorite" : "Favorite"
+            icon.source: root.contextItem !== null && root.contextItem.favorite
+                         ? "image://icons/unfavorite" : "image://icons/favorite"
             visible: root.contextItem !== null && root.contextItem.kind === "folder"
             onTriggered: root.toggleFavorite(root.contextItem)
         }
@@ -1491,11 +1762,13 @@ ApplicationWindow {
         }
         MenuItem {
             text: "Mark finished"
+            icon.source: "image://icons/done"
             visible: root.contextItem !== null && root.contextItem.kind === "file"
             onTriggered: root.markFile(root.contextItem, "done")
         }
         MenuItem {
             text: "Mark not started"
+            icon.source: "image://icons/undo"
             visible: root.contextItem !== null && root.contextItem.kind === "file"
             onTriggered: root.markFile(root.contextItem, "undo")
         }
@@ -1520,9 +1793,9 @@ ApplicationWindow {
         }
         background: Rectangle {
             radius: 8
-            color: theme.window
+            color: theme.card
             border.width: 1
-            border.color: theme.mid
+            border.color: theme.border
         }
     }
 }
