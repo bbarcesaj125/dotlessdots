@@ -19,25 +19,35 @@ type Screen struct {
 	Index         *FolderIndex
 	Scanning      bool
 	GridTop       int
+	SortMode      string // effective not-started sort for this folder: mtime|numeric
 }
 
 type TuiApp struct {
-	Stack       []*Screen
-	Running     bool
-	ExitCode    int
-	Message     string
-	PreviewOn   bool
-	ShowFolders bool
-	ShowMissing bool
-	GridView    bool
-	ListWidth   int
-	onChange    func()
+	Stack             []*Screen
+	Running           bool
+	ExitCode          int
+	Message           string
+	PreviewOn         bool
+	ShowFolders       bool
+	ShowMissing       bool
+	GridView          bool
+	ListWidth         int
+	FolderSortDefault string // config default: mtime|numeric
+	onChange          func()
 }
 
 func NewTuiApp(startDir string, filesOnly bool, showMissing ...bool) *TuiApp {
-	app := &TuiApp{Running: true, PreviewOn: true, ShowFolders: true, ListWidth: 100}
+	sm := false
 	if len(showMissing) > 0 {
-		app.ShowMissing = showMissing[0]
+		sm = showMissing[0]
+	}
+	return NewTuiAppWithConfig(startDir, filesOnly, sm, "mtime")
+}
+
+func NewTuiAppWithConfig(startDir string, filesOnly, showMissing bool, defaultSort string) *TuiApp {
+	app := &TuiApp{
+		Running: true, PreviewOn: true, ShowFolders: true, ListWidth: 100,
+		ShowMissing: showMissing, FolderSortDefault: normalizeFolderSort(defaultSort),
 	}
 	if filesOnly {
 		app.Stack = append(app.Stack, &Screen{Kind: "files"})
@@ -84,6 +94,11 @@ func (a *TuiApp) load(s *Screen, initial, useDefault bool) {
 	case "folder":
 		if initial {
 			updateDirOpened(s.Root)
+		}
+		if mode, ok := folderSortPref(s.Root); ok {
+			s.SortMode = mode
+		} else {
+			s.SortMode = normalizeFolderSort(a.FolderSortDefault)
 		}
 		ensureFolderIndex(s, a.notifyChange)
 		s.Scanning = hasQuery && (s.Index == nil || !s.Index.Ready())
@@ -218,6 +233,28 @@ func (a *TuiApp) SetListWidth(width int) {
 		a.ListWidth = width
 		a.load(a.Screen(), false, false)
 	}
+}
+
+func (a *TuiApp) ToggleSort() {
+	s := a.Screen()
+	if s.Kind != "folder" {
+		return
+	}
+	mode := s.SortMode
+	if mode != "numeric" {
+		mode = "mtime"
+	}
+	next := "numeric"
+	if mode == "numeric" {
+		next = "mtime"
+	}
+	if err := saveFolderSortPref(s.Root, next); err != nil {
+		a.Message = "cannot save folder sort"
+		return
+	}
+	s.SortMode = next
+	a.Message = "sort: " + next
+	a.load(s, false, false)
 }
 
 func (a *TuiApp) ToggleGrid() {

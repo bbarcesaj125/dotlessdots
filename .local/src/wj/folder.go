@@ -190,11 +190,27 @@ func (a *TuiApp) folderCandidates(s *Screen, queryActive bool) []folderCandidate
 			}
 			return naturalCompare(active[i].Name, active[j].Name) < 0
 		})
-		// Not-started files sort numerically/naturally ascending so episode
-		// numbers line up (S01E01, S01E02, ..., S01E10).
-		sort.SliceStable(notStarted, func(i, j int) bool {
-			return naturalCompare(notStarted[i].Name, notStarted[j].Name) < 0
-		})
+		// Not-started files use the folder's sort mode: "mtime" (newest
+		// modified first, ties natural) or "numeric" (natural ascending).
+		if s.SortMode == "numeric" {
+			sort.SliceStable(notStarted, func(i, j int) bool {
+				return naturalCompare(notStarted[i].Name, notStarted[j].Name) < 0
+			})
+		} else {
+			modTime := func(e *Entry) int64 {
+				if info, err := os.Stat(e.Key); err == nil {
+					return info.ModTime().UnixNano()
+				}
+				return 0
+			}
+			sort.SliceStable(notStarted, func(i, j int) bool {
+				mi, mj := modTime(notStarted[i]), modTime(notStarted[j])
+				if mi != mj {
+					return mi > mj
+				}
+				return naturalCompare(notStarted[i].Name, notStarted[j].Name) < 0
+			})
+		}
 		for _, e := range active {
 			items = append(items, folderCandidate{path: e.Key, name: e.Name, entry: e})
 		}

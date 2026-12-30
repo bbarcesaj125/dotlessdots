@@ -730,7 +730,7 @@ func TestFolderRecursiveSearchColumnsAndToggle(t *testing.T) {
 	}
 }
 
-func TestDefaultSortNumericAscending(t *testing.T) {
+func TestFolderSortModesAndPerFolderPersistence(t *testing.T) {
 	dir := setupEnv(t)
 	root := filepath.Join(dir, "media", "Order")
 	os.MkdirAll(filepath.Join(root, "Subfolder"), 0o755)
@@ -749,8 +749,6 @@ func TestDefaultSortNumericAscending(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// Deliberately reverse the mtimes of not-started files: sorting must be
-	// numeric ascending by name, not by modification time.
 	setMtime("Show S01E01.mp4", 4000)
 	setMtime("Show S01E02.mp4", 1000)
 	setMtime("Show S01E10.mp4", 3000)
@@ -764,33 +762,108 @@ func TestDefaultSortNumericAscending(t *testing.T) {
 		}
 	}
 	// E05 was opened but still shows "not started"; it stays in the
-	// not-started group and sorts numerically.
+	// not-started group.
 	setEntryState(t, filepath.Join(root, "Show S01E05.mp4"), 999, 0, 100, 0)
 	// Started files keep the existing last-played-descending order.
 	setEntryState(t, filepath.Join(root, "Show S01E03.mp4"), 100, 40, 100, 0)
 	setEntryState(t, filepath.Join(root, "Show S01E04.mp4"), 500, 0, 100, 1)
 
-	app := NewTuiApp(root, false)
-	var got []string
-	for _, r := range app.Screen().Rows {
-		if r.FolderPath != "" {
-			got = append(got, "dir:"+filepath.Base(r.FolderPath))
-		} else {
-			got = append(got, r.Entry.Name)
+	labels := func(app *TuiApp) []string {
+		var out []string
+		for _, r := range app.Screen().Rows {
+			if r.FolderPath != "" {
+				out = append(out, "dir:"+filepath.Base(r.FolderPath))
+			} else {
+				out = append(out, r.Entry.Name)
+			}
 		}
+		return out
 	}
-	want := []string{
+	// mtime desc for not-started files: E05(5000), E01(4000), E10(3000), E02(1000).
+	mtimeWant := []string{
+		"dir:Subfolder",
+		"Show S01E04.mp4", "Show S01E03.mp4",
+		"Show S01E05.mp4", "Show S01E01.mp4", "Show S01E10.mp4", "Show S01E02.mp4",
+	}
+	numericWant := []string{
 		"dir:Subfolder",
 		"Show S01E04.mp4", "Show S01E03.mp4",
 		"Show S01E01.mp4", "Show S01E02.mp4", "Show S01E05.mp4", "Show S01E10.mp4",
 	}
-	if strings.Join(got, "|") != strings.Join(want, "|") {
-		t.Fatalf("default numeric ordering wrong:\n got %v\nwant %v", got, want)
+	// Default config (mtime) sorts not-started files by newest mtime first.
+	app := NewTuiApp(root, false)
+	if app.Screen().SortMode != "mtime" || strings.Join(labels(app), "|") != strings.Join(mtimeWant, "|") {
+		t.Fatalf("default mtime sort wrong (mode=%s): got %v want %v", app.Screen().SortMode, labels(app), mtimeWant)
 	}
-	// Grid view shares the same row order.
-	app.ToggleGrid()
-	if len(app.Screen().Rows) != len(want) || app.Screen().Rows[3].Key != filepath.Join(root, "Show S01E01.mp4") {
-		t.Fatalf("grid should reuse the same default sort: %v", folderLabels(app.Screen().Rows))
+	// Config default numeric applies to folders without a per-folder override.
+	appNum := NewTuiAppWithConfig(root, false, false, "numeric")
+	if appNum.Screen().SortMode != "numeric" || strings.Join(labels(appNum), "|") != strings.Join(numericWant, "|") {
+		t.Fatalf("config numeric sort wrong (mode=%s): got %v want %v", appNum.Screen().SortMode, labels(appNum), numericWant)
+	}
+
+	// Alt-S toggles and persists the sort for this folder only.
+	app.Screen().Cursor = 1 // E04
+	renderer := &TuiRenderer{}
+	handleTuiKey(app, renderer, tcell.NewEventKey(tcell.KeyRune, 's', tcell.ModAlt))
+	if app.Screen().SortMode != "numeric" || app.Message != "sort: numeric" {
+		t.Fatalf("Alt-S should switch to numeric: mode=%s msg=%q", app.Screen().SortMode, app.Message)
+	}
+	if strings.Join(labels(app), "|") != strings.Join(numericWant, "|") {
+		t.Fatalf("after Alt-S numeric rows wrong: %v", labels(app))
+	}
+	if app.Screen().Cursor != 1 || app.CurrentRow().Entry.Name != "Show S01E04.mp4" {
+		t.Fatalf("sort toggle should keep the selected item: cursor=%d", app.Screen().Cursor)
+	}
+	if mode, ok := folderSortPref(root); !ok || mode != "numeric" {
+		t.Fatalf("per-folder numeric pref not saved: %q %v", mode, ok)
+	}
+	// A new app with the mtime config default still uses the folder override.
+	appAfter := NewTuiAppWithConfig(root, false, false, "mtime")
+	if appAfter.Screen().SortMode != "numeric" || strings.Join(labels(appAfter), "|") != strings.Join(numericWant, "|") {
+		t.Fatalf("per-folder pref should override config default: mode=%s rows=%v", appAfter.Screen().SortMode, labels(appAfter))
+	}
+	// Grid uses the same stored sort.
+	appAfter.ToggleGrid()
+	if strings.Join(labels(appAfter), "|") != strings.Join(numericWant, "|") {
+		t.Fatalf("grid should reuse the per-folder numeric sort: %v", labels(appAfter))
+	}
+	// Toggle back to mtime for this folder; a numeric config default is overridden.
+	handleTuiKey(appAfter, renderer, tcell.NewEventKey(tcell.KeyRune, 's', tcell.ModAlt))
+	if appAfter.Screen().SortMode != "mtime" || appAfter.Message != "sort: mtime" {
+		t.Fatalf("second Alt-S should switch to mtime: mode=%s msg=%q", appAfter.Screen().SortMode, appAfter.Message)
+	}
+	if strings.Join(labels(appAfter), "|") != strings.Join(mtimeWant, "|") {
+		t.Fatalf("after second Alt-S mtime rows wrong: %v", labels(appAfter))
+	}
+	appAfterNum := NewTuiAppWithConfig(root, false, false, "numeric")
+	if appAfterNum.Screen().SortMode != "mtime" || strings.Join(labels(appAfterNum), "|") != strings.Join(mtimeWant, "|") {
+		t.Fatalf("mtime per-folder pref should override numeric default: mode=%s rows=%v", appAfterNum.Screen().SortMode, labels(appAfterNum))
+	}
+	// Another folder without an override follows the config default.
+	other := filepath.Join(dir, "media", "Other")
+	os.MkdirAll(other, 0o755)
+	writeDummy(t, filepath.Join(other, "b.mp4"))
+	writeDummy(t, filepath.Join(other, "a.mp4"))
+	appOther := NewTuiAppWithConfig(other, false, false, "numeric")
+	if appOther.Screen().SortMode != "numeric" {
+		t.Fatalf("unconfigured folder should follow config default: %s", appOther.Screen().SortMode)
+	}
+	// The per-folder preference table is included in backup snapshots.
+	if err := saveFolderSortPref(root, "numeric"); err != nil {
+		t.Fatal(err)
+	}
+	bpath := filepath.Join(dir, "sort-pref-backup.db")
+	if _, err := backupTo(bpath); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveFolderSortPref(root, "mtime"); err != nil {
+		t.Fatal(err)
+	}
+	if err := restoreFrom(bpath); err != nil {
+		t.Fatal(err)
+	}
+	if mode, ok := folderSortPref(root); !ok || mode != "numeric" {
+		t.Fatalf("restore should bring back folder sort prefs: %q %v", mode, ok)
 	}
 }
 
@@ -871,8 +944,8 @@ func TestMissingFilesHiddenByConfig(t *testing.T) {
 		t.Setenv("WJ_CONFIG", p)
 	}
 	write("theme = \"terminal\"\n")
-	if cfg, err := loadUIConfig(); err != nil || cfg.ShowMissing {
-		t.Fatalf("show_missing should default to false: %+v %v", cfg, err)
+	if cfg, err := loadUIConfig(); err != nil || cfg.ShowMissing || cfg.FolderSort != "mtime" {
+		t.Fatalf("defaults should be show_missing=false folder_sort=mtime: %+v %v", cfg, err)
 	}
 	write("show_missing = true\n")
 	if cfg, err := loadUIConfig(); err != nil || !cfg.ShowMissing {
@@ -881,6 +954,22 @@ func TestMissingFilesHiddenByConfig(t *testing.T) {
 	write("show_missing = \"yes\"\n")
 	if _, err := loadUIConfig(); err == nil || !strings.Contains(err.Error(), "must be a boolean") {
 		t.Fatalf("invalid show_missing should error, got %v", err)
+	}
+	write("folder_sort = \"numeric\"\n")
+	if cfg, err := loadUIConfig(); err != nil || cfg.FolderSort != "numeric" {
+		t.Fatalf("folder_sort = numeric should parse: %+v %v", cfg, err)
+	}
+	write("folder_sort = \"MTime\"\n")
+	if cfg, err := loadUIConfig(); err != nil || cfg.FolderSort != "mtime" {
+		t.Fatalf("folder_sort = MTime should normalize to mtime: %+v %v", cfg, err)
+	}
+	write("folder_sort = \"size\"\n")
+	if _, err := loadUIConfig(); err == nil || !strings.Contains(err.Error(), "folder_sort") {
+		t.Fatalf("invalid folder_sort should error, got %v", err)
+	}
+	write("folder_sort = 1\n")
+	if _, err := loadUIConfig(); err == nil || !strings.Contains(err.Error(), "folder_sort") {
+		t.Fatalf("non-string folder_sort should error, got %v", err)
 	}
 }
 

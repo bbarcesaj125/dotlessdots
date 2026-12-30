@@ -54,15 +54,18 @@ picker modes (wj, wj files, wj <dir>):
 
 TUI keys: up/down move, enter plays a file or opens a folder, left arrow/esc
 goes back (or quits on the first screen), type to filter, backspace edits the
-filter, alt-p pin, alt-f favorite, alt-d toggle folders, alt-g toggle grid
+filter, alt-p pin, alt-f favorite, alt-d toggle folders, alt-s toggle
+not-started sort (mtime/numeric, remembered per folder), alt-g toggle grid
 view (folder screen, session-only), alt-t preview toggle, ctrl-l redraw,
 ctrl-c quit. A click on [← Back] goes back; clicking a row/tile selects it,
 double-click plays/opens it. In the folder view, empty search sorts folders
 first, then started/watched files by last played descending, then not-started
-files numerically ascending (S01E01, S01E02, ...); typing searches subfolders
-recursively and matches filenames and folder paths, with folders shown via
-the 📁 icon and their subfolder in its own column. Missing files are hidden
-by default; set show_missing = true in config.toml to list them. Grid view shows
+files by folder_sort from config.toml ("mtime" newest-modified-first default,
+or "numeric" ascending S01E01, S01E02, ...); alt-s overrides the choice for
+the current folder and persists it. Typing searches subfolders recursively
+and matches filenames and folder paths, with folders shown via the 📁 icon
+and their subfolder in its own column. Missing files are hidden by default;
+set show_missing = true in config.toml to list them. Grid view shows
 folder contents as thumbnail tiles (arrow keys move in 2D, Esc/back button
 goes back; folders follow the same alt-d toggle).
 

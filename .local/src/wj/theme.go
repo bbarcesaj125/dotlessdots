@@ -201,10 +201,20 @@ func readConfig() (map[string]any, error) {
 
 type uiConfig struct {
 	ShowMissing bool
+	FolderSort  string // "mtime" (default) or "numeric"
+}
+
+func normalizeFolderSort(value string) string {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "numeric":
+		return "numeric"
+	default:
+		return "mtime"
+	}
 }
 
 func loadUIConfig() (uiConfig, error) {
-	var cfg uiConfig
+	cfg := uiConfig{FolderSort: "mtime"}
 	config, err := readConfig()
 	if err != nil {
 		return cfg, err
@@ -215,6 +225,17 @@ func loadUIConfig() (uiConfig, error) {
 			return cfg, errors.New("config: 'show_missing' must be a boolean")
 		}
 		cfg.ShowMissing = value
+	}
+	if raw, ok := config["folder_sort"]; ok {
+		value, ok := raw.(string)
+		if !ok {
+			return cfg, errors.New("config: 'folder_sort' must be \"mtime\" or \"numeric\"")
+		}
+		value = strings.ToLower(strings.TrimSpace(value))
+		if value != "mtime" && value != "numeric" {
+			return cfg, errors.New("config: 'folder_sort' must be \"mtime\" or \"numeric\"")
+		}
+		cfg.FolderSort = value
 	}
 	return cfg, nil
 }

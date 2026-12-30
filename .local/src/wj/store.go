@@ -94,6 +94,12 @@ CREATE TABLE IF NOT EXISTS dirs (
     added_at    INTEGER NOT NULL
 )`
 
+const schemaFolderPrefs = `
+CREATE TABLE IF NOT EXISTS folder_prefs (
+    path      TEXT PRIMARY KEY,
+    sort_mode TEXT NOT NULL DEFAULT 'mtime'
+)`
+
 // openDB opens the journal, creating/upgrading the schema as needed.
 func openDB() (*sql.DB, error) {
 	path := dbFile()
@@ -121,6 +127,7 @@ func openDB() (*sql.DB, error) {
 		"CREATE INDEX IF NOT EXISTS entries_dir ON entries(dir)",
 		"CREATE INDEX IF NOT EXISTS entries_last_played ON entries(last_played)",
 		schemaDirs,
+		schemaFolderPrefs,
 	}
 	for _, stmt := range statements {
 		if _, err := db.Exec(stmt); err != nil {
@@ -575,6 +582,32 @@ VALUES (?, 0, 0, ?, ?, ?)`, path, pinned, favorite, now)
 	}
 	autoBackup()
 	return path, nil
+}
+
+func folderSortPref(path string) (string, bool) {
+	db, err := openDB()
+	if err != nil {
+		return "", false
+	}
+	defer db.Close()
+	var mode string
+	if err := db.QueryRow(`SELECT sort_mode FROM folder_prefs WHERE path=?`, path).Scan(&mode); err != nil {
+		return "", false
+	}
+	mode = normalizeFolderSort(mode)
+	return mode, true
+}
+
+func saveFolderSortPref(path, mode string) error {
+	mode = normalizeFolderSort(mode)
+	db, err := openDB()
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	_, err = db.Exec(`INSERT INTO folder_prefs (path, sort_mode) VALUES (?, ?)
+ON CONFLICT(path) DO UPDATE SET sort_mode=excluded.sort_mode`, path, mode)
+	return err
 }
 
 func watchLaterFile(path string) string {

@@ -83,6 +83,8 @@ func handleTuiKey(app *TuiApp, r *TuiRenderer, ev *tcell.EventKey) (*Entry, bool
 				app.ToggleFolders()
 			case 'g':
 				app.ToggleGrid()
+			case 's':
+				app.ToggleSort()
 			}
 		} else if unicode.IsPrint(ev.Rune()) {
 			app.AppendQuery(string(ev.Rune()))
@@ -121,7 +123,7 @@ func tuiRun(startDir string, filesOnly bool) int {
 	renderer.onReady = func() {
 		_ = scr.PostEvent(tcell.NewEventInterrupt(nil))
 	}
-	app := NewTuiApp(startDir, filesOnly, uiCfg.ShowMissing)
+	app := NewTuiAppWithConfig(startDir, filesOnly, uiCfg.ShowMissing, uiCfg.FolderSort)
 	app.onChange = renderer.onReady
 	{
 		w, h := scr.Size()

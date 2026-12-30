@@ -5,6 +5,11 @@ theme = "opencode"
 # Hidden journal entries whose files no longer exist (default: false).
 show_missing = false
 
+# Default order for not-started files in the folder view:
+# "mtime" (newest modified first) or "numeric" (S01E01, S01E02, ...).
+# Alt-S overrides this per folder and is remembered.
+folder_sort = "mtime"
+
 # Optional per-role overrides on top of the chosen theme.
 # Values: #rrggbb (or "default" for the terminal's own fg/bg).
 # Roles: bg, fg, muted, accent, border, selected_bg, selected_fg, match,

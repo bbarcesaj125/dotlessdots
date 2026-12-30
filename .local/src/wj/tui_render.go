@@ -650,9 +650,9 @@ func (r *TuiRenderer) drawFooter(app *TuiApp, layout RLayout) {
 	footerStyle := r.style("accent", "bg", true, false)
 	if footer == "" {
 		if layout.GridMode {
-			footer = "↑↓←→ move · enter open · esc back · alt-g list · alt-d folders · ctrl-c quit"
+			footer = "↑↓←→ move · enter open · esc back · alt-g list · alt-d folders · alt-s sort · ctrl-c quit"
 		} else {
-			footer = "↑↓ move · enter play · ←/esc back · alt-p pin · alt-f fav · alt-d folders · alt-g grid · alt-t preview · ctrl-c quit"
+			footer = "↑↓ move · enter play · ←/esc back · alt-p pin · alt-f fav · alt-d folders · alt-s sort · alt-g grid · alt-t preview · ctrl-c quit"
 		}
 		footerStyle = r.style("muted", "bg", false, false)
 	}
