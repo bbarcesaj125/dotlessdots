@@ -594,6 +594,8 @@ func run(argv []string) int {
 		return cmdToggle(argv[1:])
 	case "_dirs-rows":
 		return cmdDirsRows(argv[1:])
+	case "_ui":
+		return cmdUI(argv[1:])
 	}
 	if strings.HasPrefix(cmd, "-") {
 		fmt.Fprintf(os.Stderr, "wj: unknown option: %s\nTry 'wj --help'.\n", cmd)

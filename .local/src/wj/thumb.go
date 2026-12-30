@@ -81,6 +81,22 @@ func generateThumb(filePath, dest string) bool {
 // requestThumbnail returns the cached path when ready, or schedules
 // generation and returns "". onReady (if non-nil) is called from a goroutine
 // after a successful generation.
+// ensureThumb synchronously returns the cached thumbnail path, generating it
+// when missing. Used by the Qt bridge (worker thread per request).
+func ensureThumb(filePath string) (string, error) {
+	dest, ok := thumbCachePath(filePath)
+	if !ok {
+		return "", fmt.Errorf("cannot stat %s", filePath)
+	}
+	if fileExists(dest) {
+		return dest, nil
+	}
+	if !generateThumb(filePath, dest) {
+		return "", fmt.Errorf("thumbnail generation failed for %s", filePath)
+	}
+	return dest, nil
+}
+
 func requestThumbnail(filePath string, onReady func()) string {
 	if filePath == "" {
 		return ""

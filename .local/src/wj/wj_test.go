@@ -1084,6 +1084,171 @@ func TestGridViewNavigationAndMouse(t *testing.T) {
 	}
 }
 
+func TestUIBackendAndConfig(t *testing.T) {
+	dir := setupEnv(t)
+	root := filepath.Join(dir, "media", "UIRoot")
+	os.MkdirAll(filepath.Join(root, "Season 2", "Extras"), 0o755)
+	writeDummy(t, filepath.Join(root, "Show S01E01.mp4"))
+	writeDummy(t, filepath.Join(root, "Show S01E02.mp4"))
+	writeDummy(t, filepath.Join(root, "Show S01E03.mp4"))
+	bonus := filepath.Join(root, "Season 2", "Extras", "Bonus Clip.mp4")
+	writeDummy(t, bonus)
+	s201 := filepath.Join(root, "Season 2", "Show S02E01.mp4")
+	writeDummy(t, s201)
+	gone := filepath.Join(root, "gone.mp4")
+	writeDummy(t, gone)
+	setMtime := func(p string, sec int64) {
+		t.Helper()
+		tm := time.Unix(sec, 0)
+		if err := os.Chtimes(p, tm, tm); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e1 := filepath.Join(root, "Show S01E01.mp4")
+	e2 := filepath.Join(root, "Show S01E02.mp4")
+	setMtime(e1, 1000)
+	setMtime(e2, 5000)
+	setMtime(bonus, 3000)
+	for _, key := range []string{e1, e2, s201, gone} {
+		if _, err := recordOpen(key, 100, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setEntryState(t, e1, 200, 40, 100, 0) // in progress
+	setEntryState(t, e2, 100, 0, 100, 1)  // finished
+	setEntryState(t, s201, 300, 10, 100, 0)
+	_ = os.Remove(gone)
+
+	// Default folder view: folder first, watched by last played, then
+	// not-started by mtime desc; missing hidden unless requested.
+	res, err := buildUIFolder(root, "", true, false, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Sort != "mtime" || !res.ShowFolders || res.ShowMissing {
+		t.Fatalf("default metadata wrong: %+v", res)
+	}
+	var names []string
+	for _, r := range res.Rows {
+		names = append(names, r.Kind+":"+r.Name)
+	}
+	want := []string{"folder:Season 2", "file:Show S01E01.mp4", "file:Show S01E02.mp4", "file:Show S01E03.mp4"}
+	if strings.Join(names, "|") != strings.Join(want, "|") {
+		t.Fatalf("UI default order wrong:\n got %v\nwant %v", names, want)
+	}
+	if res.Rows[0].Thumb != "" || res.Rows[0].State != "folder" {
+		t.Fatalf("folder row shape wrong: %+v", res.Rows[0])
+	}
+	if res.Rows[1].State != "progress" || res.Rows[1].Thumb != e1 || res.Rows[1].Status != "▶ 40% · 1:00 left" {
+		t.Fatalf("progress file row wrong: %+v", res.Rows[1])
+	}
+	if res.Rows[2].State != "finished" || res.Rows[2].Thumb != e2 || res.Rows[2].Status != "✓ finished" {
+		t.Fatalf("finished file row wrong: %+v", res.Rows[2])
+	}
+
+	// Missing hidden by default, included with showMissing.
+	resShow, err := buildUIFolder(root, "", true, true, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundMissing := false
+	for _, r := range resShow.Rows {
+		if r.Name == "gone.mp4" {
+			foundMissing = true
+			if r.State != "missing" || r.Thumb != "" || r.Status != "! missing" {
+				t.Fatalf("missing row shape wrong: %+v", r)
+			}
+		}
+	}
+	if !foundMissing {
+		t.Fatalf("showMissing should include gone.mp4: %v", names)
+	}
+
+	// Numeric override / per-folder pref affects only not-started order.
+	resNum, err := buildUIFolder(root, "", true, false, "numeric")
+	if err != nil || resNum.Sort != "numeric" {
+		t.Fatalf("numeric override failed: %+v %v", resNum, err)
+	}
+	if _, err := buildUIFolder(root, "", true, false, "bogus"); err == nil {
+		t.Fatal("invalid sort override should fail")
+	}
+	if err := saveFolderSortPref(root, "numeric"); err != nil {
+		t.Fatal(err)
+	}
+	resPref, err := buildUIFolder(root, "", true, false, "")
+	if err != nil || resPref.Sort != "numeric" {
+		t.Fatalf("folder pref should override config: %+v %v", resPref, err)
+	}
+
+	// Recursive search: subfolder match, hits, and folder toggle.
+	resQ, err := buildUIFolder(root, "season 2 bonus", true, false, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resQ.Rows) != 1 || resQ.Rows[0].Key != bonus || resQ.Rows[0].RelDir != "Season 2/Extras" {
+		t.Fatalf("recursive UI query wrong: %+v", resQ.Rows)
+	}
+	if len(resQ.Rows[0].NameHits) != len("Bonus") || len(resQ.Rows[0].RelHits) == 0 {
+		t.Fatalf("UI query hits wrong: %+v", resQ.Rows[0])
+	}
+	resNoFolders, err := buildUIFolder(root, "season 2", false, false, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range resNoFolders.Rows {
+		if r.Kind == "folder" {
+			t.Fatalf("showFolders=false returned folder row: %+v", r)
+		}
+	}
+	if len(resNoFolders.Rows) == 0 {
+		t.Fatal("showFolders=false should still return files under Season 2")
+	}
+
+	// Sidebar dirs + pin/fav groups through the same backend.
+	if v, ok := toggleDirFlag(root, "favorite"); !ok || v != 1 {
+		t.Fatal("toggle favorite failed")
+	}
+	sub := filepath.Join(root, "Season 2")
+	if v, ok := toggleDirFlag(sub, "pin"); !ok || v != 1 {
+		t.Fatal("toggle pin failed")
+	}
+	dirs := uiDirList()
+	if len(dirs) != 2 || dirs[0].Path != sub || dirs[0].Group != "pinned" ||
+		dirs[1].Path != root || dirs[1].Group != "favorite" {
+		t.Fatalf("uiDirList grouping wrong: %+v", dirs)
+	}
+
+	// Config update preserves comments and sections; loadUIConfig sees it.
+	cfgPath := filepath.Join(dir, "ui-config.toml")
+	original := "# top comment\ntheme = \"opencode\"\nshow_missing = false\nfolder_sort = \"mtime\"\n\n# colors comment\n[colors]\naccent = \"#fab283\"\n"
+	if err := os.WriteFile(cfgPath, []byte(original), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("WJ_CONFIG", cfgPath)
+	if err := updateConfigValue("show_missing", "true"); err != nil {
+		t.Fatal(err)
+	}
+	if err := updateConfigValue("folder_sort", "numeric"); err != nil {
+		t.Fatal(err)
+	}
+	updated, _ := os.ReadFile(cfgPath)
+	text := string(updated)
+	if !strings.Contains(text, "# top comment") || !strings.Contains(text, "# colors comment") || !strings.Contains(text, "[colors]") ||
+		!strings.Contains(text, "show_missing = true") || !strings.Contains(text, "folder_sort = \"numeric\"") {
+		t.Fatalf("config update lost structure:\n%s", text)
+	}
+	cfg, err := loadUIConfig()
+	if err != nil || !cfg.ShowMissing || cfg.FolderSort != "numeric" {
+		t.Fatalf("updated config parse wrong: %+v %v", cfg, err)
+	}
+	if err := updateConfigValue("show_missing", "maybe"); err == nil {
+		t.Fatal("invalid config value should fail")
+	}
+	if err := updateConfigValue("unknown_key", "x"); err == nil {
+		t.Fatal("unknown config key should fail")
+	}
+}
+
 func TestLayoutAndMouse(t *testing.T) {
 	layout := tuiLayout(2, 24, 100, true)
 	if !layout.ShowPreview || layout.ListWidth < 40 || layout.ImageRows < 3 || layout.PreviewX+layout.PreviewWidth >= 100 {

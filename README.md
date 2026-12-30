@@ -35,6 +35,7 @@ working tree and the `dotfiles` wrapper as the Git frontend.
 | `.config/systemd/user/` | User units and timers |
 | `.local/bin/` | Custom executables |
 | `.local/src/wj/` | Go sources for `wj` (built to `.local/bin/wj`) |
+| `.local/src/wj-qt/` | Qt Quick (QML) interface for `wj` (`wj-qt`) |
 | `.agents/skills/` | Agent skills |
 | `AGENTS.md` | Agent instructions |
 
@@ -58,6 +59,7 @@ working tree and the `dotfiles` wrapper as the Git frontend.
 | `iptv` | Small command-line IPTV client for public subscriptions |
 | `wj` | Watch journal for mpv (Go): custom TUI (thumbnails, themes, quick watch, pins/favorites) plus fzf mode and Drive snapshots |
 | `wj-py` | Previous Python implementation of `wj`, kept as an alternative |
+| `wj-qt` | Qt Quick (QML) browser for the `wj` watch journal (system theme, external mpv) |
 | `img-pdf` | Build a document-like PDF from images |
 | `ovh-debian-bootstrap` | Harden a fresh OVH Debian VPS |
 | `dotfiles` | Git wrapper for the bare repository |
@@ -72,6 +74,21 @@ cd ~/.local/src/wj && go build -o ~/.local/bin/wj .
 ```
 
 The earlier Python implementation is kept as `~/.local/bin/wj-py` (tracked).
+
+## wj-qt
+
+`wj-qt` is a Qt Quick (QML) desktop browser modeled after Dolphin: places
+sidebar, recursive search, thumbnail grid/details views, context menus, and
+system theme/palette (Fusion). It launches external `mpv` and reuses the Go
+`wj _ui` JSON bridge for all journal/search/thumbnail/sort logic.
+
+```bash
+wj-qt              # opens Quick Watch
+wj-qt <folder>     # opens a folder directly
+```
+
+Requires PySide6 (Qt 6 QML runtime); a desktop entry is installed as
+`wj-qt.desktop` for fuzzel launchers. The terminal `wj` remains the TUI.
 
 ## Local configuration
 
