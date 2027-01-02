@@ -20,7 +20,10 @@
 !.local/bin/waybar-disk
 !.local/bin/waybar-weather
 !.local/bin/wj-py
-!.local/bin/wj-qt
+
+# Installed from the standalone wajom repository.
+.local/share/applications/wajom.desktop
+.local/share/icons/hicolor/scalable/apps/wajom.svg
 
 # Local credentials and machine-specific settings.
 .config/iptv/*

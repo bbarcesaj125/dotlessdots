@@ -1,6 +1,6 @@
--- watch-journal.lua — record mpv playback in wj's watch journal.
+-- watch-journal.lua — record mpv playback in wajo's watch journal.
 --
--- The journal itself is owned by `wj` (in ~/.local/bin); this script only
+-- The journal itself is owned by `wajo` (in ~/.local/bin); this script only
 -- forwards opens, progress, and completion as short-lived subprocess calls.
 --
 -- Notes on mpv behaviour this relies on:
@@ -22,7 +22,7 @@ local options = require 'mp.options'
 -- =============================================================================
 
 local opts = {
-    wj_path = (os.getenv('HOME') or '') .. '/.local/bin/wj',
+    wajo_path = (os.getenv('HOME') or '') .. '/.local/bin/wajo',
     tick = 10,            -- seconds between progress writes while playing
     hint = true,          -- OSD reminder of the last file in the same folder
     hint_duration = 6,    -- seconds the reminder stays on screen
@@ -47,8 +47,8 @@ local function fmt(value)
     return string.format('%.3f', value or 0)
 end
 
-local function call_wj(args, capture)
-    local argv = { opts.wj_path }
+local function call_wajo(args, capture)
+    local argv = { opts.wajo_path }
     for i = 1, #args do
         argv[#argv + 1] = args[i]
     end
@@ -59,18 +59,18 @@ local function call_wj(args, capture)
         cancellable = false,
     })
     if res.error then
-        msg.warn('wj failed: ' .. tostring(res.error))
+        msg.warn('wajo failed: ' .. tostring(res.error))
         return nil
     end
     if res.status ~= 0 then
-        msg.warn('wj exited with status ' .. tostring(res.status))
+        msg.warn('wajo exited with status ' .. tostring(res.status))
         return nil
     end
     return res.stdout
 end
 
 local function send_open()
-    local out = call_wj({
+    local out = call_wajo({
         '_record', 'open', cur.path, fmt(cur.duration), cur.title or '',
     }, true)
     if out and opts.hint then
@@ -86,7 +86,7 @@ local function send_pos()
     if not cur.path or cur.completed or cur.pos == nil then
         return
     end
-    call_wj({'_record', 'pos', cur.path, fmt(cur.pos), fmt(cur.duration)})
+    call_wajo({'_record', 'pos', cur.path, fmt(cur.pos), fmt(cur.duration)})
 end
 
 local function send_done()
@@ -94,14 +94,14 @@ local function send_done()
         return
     end
     cur.completed = true
-    call_wj({'_record', 'done', cur.path, fmt(cur.duration)})
+    call_wajo({'_record', 'done', cur.path, fmt(cur.duration)})
 end
 
 local function send_done_again()
     if not cur.path then
         return
     end
-    call_wj({'_record', 'done', cur.path, fmt(cur.duration)})
+    call_wajo({'_record', 'done', cur.path, fmt(cur.duration)})
 end
 
 -- =============================================================================
@@ -188,8 +188,8 @@ mp.register_event('shutdown', function()
         end
     end
     -- Snapshot to ~/Drive after the final position is in the live journal.
-    -- wj exits non-zero if it cannot, which only logs a warning in mpv.
-    call_wj({'backup'})
+    -- wajo exits non-zero if it cannot, which only logs a warning in mpv.
+    call_wajo({'backup'})
 end)
 
 mp.add_periodic_timer(tonumber(opts.tick) or 10, function()

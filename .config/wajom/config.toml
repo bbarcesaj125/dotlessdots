@@ -1,5 +1,5 @@
-# wj TUI appearance. Built-in themes: run `wj --list-themes`.
-# Precedence: --theme=<name> > WJ_THEME > this file > "terminal".
+# Wajom TUI appearance. Built-in themes: run `wajo --list-themes`.
+# Precedence: --theme=<name> > WAJOM_THEME > this file > "terminal".
 theme = "opencode"
 
 # Hidden journal entries whose files no longer exist (default: false).
@@ -9,6 +9,10 @@ show_missing = false
 # "mtime" (newest modified first) or "numeric" (S01E01, S01E02, ...).
 # Alt-S overrides this per folder and is remembered.
 folder_sort = "mtime"
+
+# Default view mode for folders in wajom:
+# "icons" or "details". The View menu remembers overrides per folder.
+view_mode = "icons"
 
 # Optional per-role overrides on top of the chosen theme.
 # Values: #rrggbb (or "default" for the terminal's own fg/bg).

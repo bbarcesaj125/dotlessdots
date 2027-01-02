@@ -1,9 +1,0 @@
-[Desktop Entry]
-Type=Application
-Name=Watch Journal
-Comment=Browse and play watched media with mpv
-Exec=wj-qt %f
-Icon=video-x-generic
-Terminal=false
-Categories=AudioVideo;Player;
-StartupNotify=true
