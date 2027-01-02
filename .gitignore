@@ -25,6 +25,11 @@
 .local/share/applications/wajom.desktop
 .local/share/icons/hicolor/scalable/apps/wajom.svg
 
+# Wajom runtime state and Drive backups stay local, never in Git.
+.local/share/wajom/
+.cache/wajom/
+Drive/Backups/wajom/
+
 # Local credentials and machine-specific settings.
 .config/iptv/*
 !.config/iptv/config.example
